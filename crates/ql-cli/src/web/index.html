@@ -278,13 +278,13 @@ function renderPeers(s) {
   const running = s.role !== "offline";
   $("peerSection").style.display = running ? "" : "none";
   if (!running) return;
-  const me = `<div class="meta">this node: <code>${esc(s.p2p_addr)}</code> (gRPC)</div>`;
+  const me = `<div class="meta">this node: <code>${esc(s.p2p_addr)}</code> &middot; node id <code title="${esc(s.node_id)}">${short(s.node_id, 16)}</code> &middot; gRPC over TLS 1.3, X25519MLKEM768</div>`;
   $("peers").innerHTML = me + (s.peers.length
-    ? `<table style="margin-top:8px"><tr><th>peer</th><th>height</th><th>status</th></tr>
-        ${s.peers.map((p) => `<tr><td style="font-family:var(--mono)">${esc(p.addr)}</td><td>${p.height}</td>
+    ? `<table style="margin-top:8px"><tr><th>peer</th><th>node id</th><th>height</th><th>status</th></tr>
+        ${s.peers.map((p) => `<tr><td style="font-family:var(--mono)">${esc(p.addr)}</td><td style="font-family:var(--mono)" title="${esc(p.node_id)}">${short(p.node_id, 16)}</td><td>${p.height}</td>
           <td>${p.height < s.height ? "behind" : p.height > s.height ? "ahead (syncing)" : "in sync"}${p.strikes ? `, ${p.strikes} strike${p.strikes === 1 ? "" : "s"}` : ""}</td></tr>`).join("")}
       </table>`
-    : `<div class="empty" style="margin-top:8px">No peers. Start another node with <code>--peer ${esc(s.p2p_addr)}</code>.</div>`);
+    : `<div class="empty" style="margin-top:8px">No peers. Start another node with <code>--peer ${esc(s.p2p_addr)}#${esc(s.node_id)}</code>.</div>`);
 }
 
 function renderPool(s) {

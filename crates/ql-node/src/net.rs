@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
+use rustls::{ClientConfig, ServerConfig};
 use tokio_stream::Stream;
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::{Channel, Server};
 use tonic::{Request, Response, Status};
 
 use ql_ledger::{Block, LedgerError};
@@ -28,6 +28,7 @@ use crate::proto::{
     GetTransfersRequest, GetTransfersResponse, HandshakeRequest, HandshakeResponse,
 };
 use crate::seen::Id;
+use crate::tls::{NodeIdentity, PeerIdentity, connect_channel, incoming, normalize_addr, parse_peer};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Largest gRPC message accepted or sent. A 256-transfer SLH-DSA block is ~2 MB.
@@ -36,10 +37,12 @@ pub const MAX_ANNOUNCE_IDS: usize = 1024;
 pub const MAX_GET_TRANSFERS: usize = 512;
 pub const MAX_GET_BLOCKS: u32 = 100;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetConfig {
-    /// URL other nodes use to reach this node's gRPC port, e.g. http://10.0.0.5:9787
+    /// URL other nodes use to reach this node's gRPC port, e.g. https://10.0.0.5:9787
     pub listen_addr: String,
+    /// This node's TLS identity (certificate and key).
+    pub identity: Arc<NodeIdentity>,
     pub max_peers: usize,
     /// Invalid items a peer may send before it is disconnected and banned.
     pub max_strikes: u32,
@@ -52,9 +55,10 @@ pub struct NetConfig {
 }
 
 impl NetConfig {
-    pub fn new(listen_addr: impl Into<String>) -> Self {
+    pub fn new(listen_addr: impl Into<String>, identity: Arc<NodeIdentity>) -> Self {
         NetConfig {
-            listen_addr: normalize(&listen_addr.into()),
+            listen_addr: normalize_addr(&listen_addr.into()),
+            identity,
             max_peers: 32,
             max_strikes: 10,
             sync_batch: MAX_GET_BLOCKS,
@@ -69,12 +73,14 @@ impl NetConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub addr: String,
+    pub node_id: String,
     pub height: u64,
     pub strikes: u32,
 }
 
 struct Peer {
     client: NodeClient<Channel>,
+    node_id: String,
     height: u64,
     strikes: u32,
 }
@@ -83,7 +89,10 @@ pub struct Network {
     core: Arc<NodeCore>,
     config: NetConfig,
     peers: Mutex<HashMap<String, Peer>>,
+    /// Node ids banned for misbehaviour (for this session).
     banned: Mutex<HashSet<String>>,
+    client_tls: Arc<ClientConfig>,
+    server_tls: Arc<ServerConfig>,
     bootstrap: Mutex<Vec<String>>,
     sync_lock: tokio::sync::Mutex<()>,
     /// Addresses with a connect in progress, so concurrent attempts (our own
@@ -101,10 +110,6 @@ impl Drop for ConnectingGuard<'_> {
     fn drop(&mut self) {
         lock(self.set).remove(&self.addr);
     }
-}
-
-fn normalize(addr: &str) -> String {
-    addr.trim().trim_end_matches('/').to_string()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,16 +135,24 @@ fn to_id(bytes: &[u8]) -> Option<Id> {
 }
 
 impl Network {
-    pub fn new(core: Arc<NodeCore>, config: NetConfig) -> Arc<Self> {
-        Arc::new(Network {
+    pub fn new(core: Arc<NodeCore>, config: NetConfig) -> Result<Arc<Self>, String> {
+        let client_tls = config.identity.client_config()?;
+        let server_tls = config.identity.server_config()?;
+        Ok(Arc::new(Network {
             core,
             config,
             peers: Mutex::new(HashMap::new()),
             banned: Mutex::new(HashSet::new()),
+            client_tls,
+            server_tls,
             bootstrap: Mutex::new(Vec::new()),
             sync_lock: tokio::sync::Mutex::new(()),
             connecting: Mutex::new(HashSet::new()),
-        })
+        }))
+    }
+
+    pub fn node_id(&self) -> &str {
+        self.config.identity.node_id()
     }
 
     pub fn core(&self) -> &Arc<NodeCore> {
@@ -153,7 +166,7 @@ impl Network {
     pub fn peers(&self) -> Vec<PeerInfo> {
         let mut v: Vec<PeerInfo> = lock(&self.peers)
             .iter()
-            .map(|(a, p)| PeerInfo { addr: a.clone(), height: p.height, strikes: p.strikes })
+            .map(|(a, p)| PeerInfo { addr: a.clone(), node_id: p.node_id.clone(), height: p.height, strikes: p.strikes })
             .collect();
         v.sort_by(|a, b| a.addr.cmp(&b.addr));
         v
@@ -193,17 +206,15 @@ impl Network {
 
     /// Peers to keep connected to; reconnected by the maintenance loop.
     pub fn add_bootstrap(&self, addrs: &[String]) {
-        lock(&self.bootstrap).extend(addrs.iter().map(|a| normalize(a)));
+        lock(&self.bootstrap).extend(addrs.iter().map(|a| a.trim().to_string()));
     }
 
-    /// Connect, handshake, register the peer, and sync if it is ahead.
-    pub async fn connect(self: &Arc<Self>, addr: &str) -> Result<(), String> {
-        let addr = normalize(addr);
-        if addr == self.config.listen_addr || lock(&self.peers).contains_key(&addr) {
+    /// Connect over post-quantum TLS, handshake, register the peer, and sync if
+    /// it is ahead. `spec` is `https://host:port`, optionally `#<node-id>` to pin.
+    pub async fn connect(self: &Arc<Self>, spec: &str) -> Result<(), String> {
+        let (addr, pin) = parse_peer(spec);
+        if addr.is_empty() || addr == self.config.listen_addr || lock(&self.peers).contains_key(&addr) {
             return Ok(());
-        }
-        if lock(&self.banned).contains(&addr) {
-            return Err(format!("{addr} is banned"));
         }
         if lock(&self.peers).len() >= self.config.max_peers {
             return Err("peer limit reached".into());
@@ -212,13 +223,23 @@ impl Network {
             return Ok(()); // another task is already connecting to this peer
         }
         let _guard = ConnectingGuard { set: &self.connecting, addr: addr.clone() };
-        let channel = Endpoint::from_shared(addr.clone())
-            .map_err(|e| format!("bad peer address {addr}: {e}"))?
-            .connect_timeout(self.config.connect_timeout)
-            .timeout(self.config.request_timeout)
-            .connect()
-            .await
-            .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+        let (channel, node_id) = connect_channel(
+            &addr,
+            pin,
+            self.client_tls.clone(),
+            self.config.connect_timeout,
+            self.config.request_timeout,
+        )
+        .await?;
+        if node_id == self.node_id() {
+            return Err(format!("{addr} is this node"));
+        }
+        if lock(&self.banned).contains(&node_id) {
+            return Err(format!("{addr} (node {}) is banned", &node_id[..16]));
+        }
+        if lock(&self.peers).values().any(|p| p.node_id == node_id) {
+            return Ok(()); // same node already connected under another address
+        }
         let mut client = NodeClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -234,8 +255,9 @@ impl Network {
         if lock(&self.peers).contains_key(&addr) {
             return Ok(());
         }
-        lock(&self.peers).insert(addr.clone(), Peer { client: client.clone(), height: resp.height, strikes: 0 });
-        println!("peer connected: {addr} (height {})", resp.height);
+        lock(&self.peers)
+            .insert(addr.clone(), Peer { client: client.clone(), node_id: node_id.clone(), height: resp.height, strikes: 0 });
+        println!("peer connected: {addr} node {}... (height {})", &node_id[..16], resp.height);
         // Gossip only announces transfers as they arrive, so offer a new peer
         // everything already pending; it fetches only what it has not seen.
         self.announce_pending_to(&addr, client);
@@ -252,19 +274,23 @@ impl Network {
         }
     }
 
-    /// Record misbehaviour; ban the peer once it reaches the strike limit.
+    /// Record misbehaviour; ban the peer's node id once it reaches the strike limit.
     pub fn strike(&self, addr: &str, reason: &str) {
-        let banned = {
+        let banned_id = {
             let mut peers = lock(&self.peers);
             let Some(p) = peers.get_mut(addr) else { return };
             p.strikes += 1;
             eprintln!("peer {addr}: strike {} ({reason})", p.strikes);
-            p.strikes >= self.config.max_strikes
+            (p.strikes >= self.config.max_strikes).then(|| p.node_id.clone())
         };
-        if banned {
-            lock(&self.banned).insert(addr.to_string());
+        if let Some(id) = banned_id {
+            lock(&self.banned).insert(id);
             self.disconnect(addr, "too many invalid messages, banned");
         }
+    }
+
+    pub fn is_banned(&self, node_id: &str) -> bool {
+        lock(&self.banned).contains(node_id)
     }
 
     async fn sync_logged(self: &Arc<Self>, addr: &str) {
@@ -317,11 +343,17 @@ impl Network {
     }
 
     /// Handle a peer's announce: fetch unseen transfers, sync if it is ahead.
-    pub async fn handle_announce(self: &Arc<Self>, req: AnnounceRequest) {
-        let from = normalize(&req.from_addr);
-        let Some(mut client) = self.client(&from) else {
+    /// Ignored unless the caller's TLS identity is the peer registered at the
+    /// address it claims, so a node cannot speak for another.
+    pub async fn handle_announce(self: &Arc<Self>, caller_id: &str, req: AnnounceRequest) {
+        let from = normalize_addr(&req.from_addr);
+        let registered = lock(&self.peers).get(&from).map(|p| (p.client.clone(), p.node_id.clone()));
+        let Some((mut client, node_id)) = registered else {
             return; // only registered peers are listened to
         };
+        if node_id != caller_id {
+            return;
+        }
         if let Some(p) = lock(&self.peers).get_mut(&from) {
             p.height = p.height.max(req.tip_height);
         }
@@ -508,7 +540,7 @@ impl Network {
                     .max_decoding_message_size(MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(MAX_MESSAGE_BYTES),
             )
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(incoming(listener, self.server_tls.clone()))
             .await
             .map_err(|e| format!("gRPC server failed: {e}"))
     }
@@ -517,6 +549,11 @@ impl Network {
 /// gRPC service: the inbound side of the protocol.
 struct GrpcNode {
     net: Arc<Network>,
+}
+
+/// The caller's TLS identity. Every inbound connection has one (mutual TLS).
+fn caller<T>(req: &Request<T>) -> Result<PeerIdentity, Status> {
+    req.extensions().get::<PeerIdentity>().cloned().ok_or_else(|| Status::unauthenticated("no TLS client identity"))
 }
 
 fn json<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, Status> {
@@ -528,16 +565,23 @@ type BlockStream = Pin<Box<dyn Stream<Item = Result<BlockMessage, Status>> + Sen
 #[tonic::async_trait]
 impl NodeRpc for GrpcNode {
     async fn handshake(&self, req: Request<HandshakeRequest>) -> Result<Response<HandshakeResponse>, Status> {
+        let who = caller(&req)?;
+        if self.net.is_banned(&who.node_id) {
+            return Err(Status::permission_denied("banned"));
+        }
         let req = req.into_inner();
         self.net
             .check_identity(req.protocol_version, &req.chain_id, &req.genesis_hash)
             .map_err(Status::failed_precondition)?;
-        // Connect back so gossip flows both ways. The peer limit bounds this.
-        let back = normalize(&req.listen_addr);
+        // Connect back so gossip flows both ways, pinned to the caller's identity:
+        // the address it gave must be served by the same node. The peer limit
+        // bounds this.
+        let back = normalize_addr(&req.listen_addr);
         if !back.is_empty() && self.net.client(&back).is_none() {
             let net = self.net.clone();
+            let pinned = format!("{back}#{}", who.node_id);
             tokio::spawn(async move {
-                if let Err(e) = net.connect(&back).await {
+                if let Err(e) = net.connect(&pinned).await {
                     eprintln!("{e}");
                 }
             });
@@ -573,13 +617,14 @@ impl NodeRpc for GrpcNode {
     }
 
     async fn announce(&self, req: Request<AnnounceRequest>) -> Result<Response<AnnounceResponse>, Status> {
+        let who = caller(&req)?;
         let req = req.into_inner();
         if req.transfer_ids.len() > MAX_ANNOUNCE_IDS {
             return Err(Status::invalid_argument(format!("at most {MAX_ANNOUNCE_IDS} ids per announce")));
         }
         // Reply at once; fetching happens in the background.
         let net = self.net.clone();
-        tokio::spawn(async move { net.handle_announce(req).await });
+        tokio::spawn(async move { net.handle_announce(&who.node_id, req).await });
         Ok(Response::new(AnnounceResponse {}))
     }
 
@@ -597,11 +642,15 @@ impl NodeRpc for GrpcNode {
 
 /// Fetch a genesis from `addr` for bootstrapping, accepting it only if its
 /// hash equals `expected_hash` (obtained out of band from a trusted source).
-pub async fn fetch_genesis(addr: &str, expected_hash: &[u8]) -> Result<ql_ledger::Genesis, String> {
-    let mut client = NodeClient::connect(normalize(addr))
-        .await
-        .map_err(|e| format!("cannot connect to {addr}: {e}"))?
-        .max_decoding_message_size(MAX_MESSAGE_BYTES);
+pub async fn fetch_genesis(
+    spec: &str,
+    expected_hash: &[u8],
+    identity: &NodeIdentity,
+) -> Result<ql_ledger::Genesis, String> {
+    let (addr, pin) = parse_peer(spec);
+    let timeout = Duration::from_secs(30);
+    let (channel, _) = connect_channel(&addr, pin, identity.client_config()?, timeout, timeout).await?;
+    let mut client = NodeClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let resp = client.get_genesis(GetGenesisRequest {}).await.map_err(|e| e.message().to_string())?.into_inner();
     let genesis: ql_ledger::Genesis =
         serde_json::from_slice(&resp.genesis_json).map_err(|e| format!("bad genesis from peer: {e}"))?;
@@ -640,8 +689,8 @@ mod tests {
     }
 
     #[test]
-    fn address_normalization() {
-        assert_eq!(normalize(" http://a:1/ "), "http://a:1");
-        assert_eq!(NetConfig::new("http://x:9/").listen_addr, "http://x:9");
+    fn listen_address_is_normalized_to_https() {
+        let id = Arc::new(NodeIdentity::generate().unwrap());
+        assert_eq!(NetConfig::new("http://x:9/", id).listen_addr, "https://x:9");
     }
 }

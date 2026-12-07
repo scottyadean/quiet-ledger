@@ -64,6 +64,11 @@ impl Node {
         }
     }
 
+    /// This node's TLS identity for peer connections, created on first use.
+    pub fn node_identity(&self) -> BoxResult<ql_node::tls::NodeIdentity> {
+        Ok(ql_node::tls::NodeIdentity::load_or_create(&self.data_dir.join("node_identity.json"))?)
+    }
+
     pub fn ledger_path(&self) -> PathBuf {
         self.data_dir.join("ledger.jsonl")
     }

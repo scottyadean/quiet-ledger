@@ -38,7 +38,7 @@ impl Service {
         let lock = node.lock()?;
         let store = node.open()?;
         let core = NodeCore::new(store, role, core_config)?;
-        let net = Network::new(core, net_config);
+        let net = Network::new(core, net_config)?;
         Ok(Arc::new(Service { node, net, _lock: lock }))
     }
 
@@ -83,11 +83,12 @@ impl Service {
         let core = self.core();
         snap.role = if core.is_validator() { "validator" } else { "full" };
         snap.p2p_addr = self.net.listen_addr().to_string();
+        snap.node_id = self.net.node_id().to_string();
         snap.peers = self
             .net
             .peers()
             .into_iter()
-            .map(|p| PeerView { addr: p.addr, height: p.height, strikes: p.strikes })
+            .map(|p| PeerView { addr: p.addr, node_id: p.node_id, height: p.height, strikes: p.strikes })
             .collect();
         snap.producer = core.is_validator().then(|| ProducerView {
             block_interval_ms: core.config().block_interval.as_millis() as u64,
@@ -104,8 +105,13 @@ mod tests {
     use crate::keystore::TEST_PARAMS;
     use crate::node::run_demo;
     use ql_core::{Scheme, Transfer};
+    use ql_node::tls::NodeIdentity;
 
     const PW: &str = "password123";
+
+    fn net_config() -> NetConfig {
+        NetConfig::new("https://127.0.0.1:1", Arc::new(NodeIdentity::generate().unwrap()))
+    }
 
     fn started(dir: &std::path::Path, validator: bool) -> Arc<Service> {
         let node = Node::new(dir).with_kdf(TEST_PARAMS);
@@ -113,7 +119,7 @@ mod tests {
             run_demo(&node, Scheme::MlDsa44, Scheme::MlDsa44, PW).unwrap();
         }
         let role = if validator { Role::Validator(node.unlock_validator(PW).unwrap()) } else { Role::Full };
-        Service::start(node, role, CoreConfig::DEFAULT, NetConfig::new("http://127.0.0.1:1")).unwrap()
+        Service::start(node, role, CoreConfig::DEFAULT, net_config()).unwrap()
     }
 
     #[test]
@@ -199,12 +205,12 @@ mod tests {
         let svc = started(dir.path(), true);
         let node = Node::new(dir.path()).with_kdf(TEST_PARAMS);
         let v = node.unlock_validator(PW).unwrap();
-        assert!(Service::start(node, Role::Validator(v), CoreConfig::DEFAULT, NetConfig::new("http://x:1")).is_err());
+        assert!(Service::start(node, Role::Validator(v), CoreConfig::DEFAULT, net_config()).is_err());
         drop(svc);
 
         let node = Node::new(dir.path()).with_kdf(TEST_PARAMS);
         let impostor = Role::Validator(Scheme::MlDsa44.generate().unwrap());
-        let err = Service::start(node, impostor, CoreConfig::DEFAULT, NetConfig::new("http://x:1"))
+        let err = Service::start(node, impostor, CoreConfig::DEFAULT, net_config())
             .err()
             .unwrap()
             .to_string();
