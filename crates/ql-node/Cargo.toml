@@ -6,15 +6,21 @@ license.workspace = true
 
 [dependencies]
 hex = "0.4.3"
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 prost = "0.14.6"
 ql-core = { version = "0.1.0", path = "../ql-core" }
 ql-ledger = { version = "0.1.0", path = "../ql-ledger" }
+rcgen = "0.14.11"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-webpki = "0.103.17"
 serde = "1.0.229"
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
+tower = { version = "0.5.3", features = ["util"] }
 
 [build-dependencies]
 protox = "0.10.0"

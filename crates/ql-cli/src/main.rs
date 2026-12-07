@@ -113,10 +113,11 @@ enum Cmd {
         /// Interface for the gRPC server; use 0.0.0.0 to accept peers from other machines
         #[arg(long, default_value = "127.0.0.1")]
         p2p_bind: String,
-        /// URL peers use to reach this node [default: http://127.0.0.1:<p2p-port>]
+        /// URL peers use to reach this node [default: https://127.0.0.1:<p2p-port>]
         #[arg(long)]
         public_addr: Option<String>,
-        /// Peer to connect to and keep connected (repeatable), e.g. http://10.0.0.5:9787
+        /// Peer to connect to and keep connected (repeatable), e.g. https://10.0.0.5:9787,
+        /// optionally pinned to a node id: https://10.0.0.5:9787#<node-id>
         #[arg(long = "peer")]
         peers: Vec<String>,
         /// Run as a full node even if a validator key is present
@@ -221,13 +222,15 @@ fn run(cli: Cli) -> BoxResult<()> {
                 max_block_transfers: max_block_transfers.max(1),
                 ..CoreConfig::DEFAULT
             };
-            let public = public_addr.unwrap_or_else(|| format!("http://127.0.0.1:{p2p_port}"));
-            let svc = Service::start(node, role, core_config, NetConfig::new(public))?;
+            let public = public_addr.unwrap_or_else(|| format!("https://127.0.0.1:{p2p_port}"));
+            let identity = std::sync::Arc::new(node.node_identity()?);
+            let svc = Service::start(node, role, core_config, NetConfig::new(public, identity))?;
             tokio::runtime::Runtime::new()?.block_on(run_node(svc, port, &p2p_bind, p2p_port, &peers))?;
         }
         Cmd::Join { peer, genesis_hash } => {
             let expected = hex::decode(genesis_hash.trim()).map_err(|e| format!("bad genesis hash: {e}"))?;
-            let genesis = tokio::runtime::Runtime::new()?.block_on(fetch_genesis(&peer, &expected))?;
+            let identity = node.node_identity()?;
+            let genesis = tokio::runtime::Runtime::new()?.block_on(fetch_genesis(&peer, &expected, &identity))?;
             let store = node.init_from_genesis(genesis)?;
             println!(
                 "joined chain '{}' (genesis {}...)\nnow run: ql --data {} serve --peer {peer}",
@@ -251,11 +254,12 @@ async fn run_node(svc: std::sync::Arc<Service>, port: u16, bind: &str, p2p_port:
         .map_err(|e| format!("cannot bind gRPC on {bind}:{p2p_port}: {e}"))?;
     let core = svc.core();
     println!(
-        "{} node, chain '{}' height {}; gRPC on {bind}:{p2p_port}, advertised as {}",
+        "{} node, chain '{}' height {}; gRPC over post-quantum TLS on {bind}:{p2p_port}\n  advertised as {}#{}",
         if core.is_validator() { "validator" } else { "full" },
         core.genesis().chain_id,
         core.tip().0,
-        svc.net().listen_addr()
+        svc.net().listen_addr(),
+        svc.net().node_id()
     );
     svc.net().add_bootstrap(peers);
     tokio::spawn(core.clone().run_producer());

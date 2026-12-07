@@ -60,6 +60,7 @@ pub struct BlockView {
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerView {
     pub addr: String,
+    pub node_id: String,
     pub height: u64,
     pub strikes: u32,
 }
@@ -91,6 +92,8 @@ pub struct Snapshot {
     /// "validator", "full", or "offline" (read from disk, no node running).
     pub role: &'static str,
     pub p2p_addr: String,
+    /// This node's TLS identity (hash of its certificate).
+    pub node_id: String,
     pub peers: Vec<PeerView>,
 }
 
@@ -165,6 +168,7 @@ pub fn empty_snapshot(wallets: &[Wallet]) -> Snapshot {
         producer: None,
         role: "offline",
         p2p_addr: String::new(),
+        node_id: String::new(),
         peers: Vec::new(),
     }
 }
@@ -222,6 +226,7 @@ pub fn build_snapshot(ledger: &Ledger, mempool: Option<&Mempool>, wallets: &[Wal
         producer: None,
         role: "offline",
         p2p_addr: String::new(),
+        node_id: String::new(),
         peers: Vec::new(),
     }
 }

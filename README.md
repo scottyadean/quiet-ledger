@@ -66,33 +66,35 @@ Addresses are the first 32 bytes of SHA-512 over the scheme tag and public key, 
 
 ## Running several nodes
 
-Nodes talk to each other over gRPC (`crates/ql-node/proto/ql.proto`). Only the validator makes blocks; full nodes verify, store and relay blocks and transfers.
+Nodes talk to each other over gRPC (`crates/ql-node/proto/ql.proto`) on TLS 1.3 with a hybrid post-quantum key exchange. Only the validator makes blocks; full nodes verify, store and relay blocks and transfers.
 
 ```sh
 # Validator (has validator.json from `ql demo` or `ql init`)
-ql --data .qlA serve --port 8787 --p2p-port 9787
+ql --data .qlA serve --port 8787 --p2p-port 9787   # prints https://127.0.0.1:9787#<node-id>
 ql --data .qlA genesis                      # share the printed genesis hash
 
 # A new full node: fetch the genesis from a peer, accepted only if it matches the hash
-ql --data .qlB join --peer http://127.0.0.1:9787 --genesis-hash <hash>
-ql --data .qlB serve --port 8788 --p2p-port 9788 --peer http://127.0.0.1:9787
+ql --data .qlB join --peer https://127.0.0.1:9787#<node-id> --genesis-hash <hash>
+ql --data .qlB serve --port 8788 --p2p-port 9788 --peer https://127.0.0.1:9787#<node-id>
 
 # Submit to any node; it is relayed to the validator and the block comes back to everyone
 ql --data .qlA transfer --from alice --to bob --amount 3 --node http://127.0.0.1:8788
 ```
 
-For peers on other machines, add `--p2p-bind 0.0.0.0 --public-addr http://<this-host>:9787`.
+For peers on other machines, add `--p2p-bind 0.0.0.0 --public-addr https://<this-host>:9787`. The `#<node-id>` suffix is optional; without it the connection is still encrypted, but the first contact is not authenticated.
 
 How it works:
 
-- **Handshake:** peers exchange protocol version, chain id, genesis hash and tip. A mismatch is refused. The callee connects back so gossip flows both ways.
+- **Transport security:** TLS 1.3 only, and the only key exchange offered or accepted is X25519MLKEM768 (X25519 combined with FIPS 203 ML-KEM-768), so recorded traffic stays private even against a future quantum computer. A peer without post-quantum support fails the handshake; there is no fallback. Plaintext connections get a TLS alert.
+- **Node identity:** mutual TLS with a self-signed Ed25519 certificate per node, created on first start in `node_identity.json` (mode 0600). The node id is a hash of the certificate. Peers can be pinned by id. Certificate signatures are Ed25519, which is not quantum-safe; that only matters to an attacker with a quantum computer during a live handshake, because the key exchange protects recorded traffic. Rust TLS libraries do not support ML-DSA certificates yet.
+- **Handshake:** peers exchange protocol version, chain id, genesis hash and tip. A mismatch is refused. The callee connects back, pinned to the caller's TLS identity, so gossip flows both ways and the address a node gives must be served by that same node.
 - **Sync:** a node behind a peer streams blocks from `GetBlocks(from_height)` and validates each one (hash link, validator signature, every transfer) before writing it.
 - **Gossip:** announce-then-fetch. New transfer ids and the tip are announced to every peer except the sender (batched over 100 ms). Peers fetch only transfers they have not seen and sync if behind. Pending transfers are also offered to each newly connected peer and re-offered every maintenance pass (10 s).
 - **Encoding:** ledger objects travel as JSON inside protobuf `bytes`. Receivers recompute every hash and signature from the parsed fields, so the wire encoding cannot change what is valid.
 - **Limits:** 8 MB per message, 1,024 ids per announce, 512 transfers per fetch, 100 blocks per sync request, 32 peers, 32 concurrent requests per connection, 30 s request timeout.
-- **Misbehaviour:** a peer that sends an invalid signature, a forged block or unrequested data gets a strike; at 10 strikes it is disconnected and banned for the session. Nonce and balance failures do not count, since they happen honestly when nodes see transfers in a different order.
+- **Misbehaviour:** a peer that sends an invalid signature, a forged block or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures do not count, since they happen honestly when nodes see transfers in a different order.
 
-Not done yet: TLS (gRPC traffic is plaintext; the planned transport is TLS with hybrid X25519 + ML-KEM key exchange), peer discovery beyond configured and connect-back peers, persistence of pending transfers, and fork handling (with one validator a valid chain cannot fork, so a conflicting block is simply rejected).
+Not done yet: peer discovery beyond configured and connect-back peers, persistence of pending transfers, and fork handling (with one validator a valid chain cannot fork, so a conflicting block is simply rejected).
 
 ## Project conventions
 

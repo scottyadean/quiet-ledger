@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio_stream::Stream;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
 use ql_core::{Address, Keypair, Scheme, SignedTransfer, Transfer};
 use ql_ledger::{Allocation, Block, Genesis, LedgerStore, ValidatorKey};
 use ql_node::core::{CoreConfig, NodeCore, Role, Source};
 use ql_node::net::{NetConfig, Network, PROTOCOL_VERSION, fetch_genesis};
+use ql_node::tls::{NodeIdentity, incoming};
 use ql_node::proto::node_server::{Node as NodeRpc, NodeServer};
 use ql_node::proto::*;
 
@@ -62,11 +62,11 @@ async fn start(genesis: Genesis, role: Role, peers: &[&str]) -> TestNode {
     let store = LedgerStore::create(dir.path().join("ledger.jsonl"), genesis).unwrap();
     let core = NodeCore::new(store, role, fast_core_config()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = format!("http://{}", listener.local_addr().unwrap());
-    let mut cfg = NetConfig::new(&addr);
+    let addr = format!("https://{}", listener.local_addr().unwrap());
+    let mut cfg = NetConfig::new(&addr, Arc::new(NodeIdentity::generate().unwrap()));
     cfg.maintenance_interval = Duration::from_millis(300);
     cfg.announce_delay = Duration::from_millis(20);
-    let net = Network::new(core.clone(), cfg);
+    let net = Network::new(core.clone(), cfg).unwrap();
     net.add_bootstrap(&peers.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     tokio::spawn(net.clone().run(listener));
     tokio::spawn(core.run_producer());
@@ -132,8 +132,9 @@ async fn late_joiner_bootstraps_from_trusted_genesis_hash_and_syncs() {
     }
 
     let trusted_hash = genesis(CHAIN).hash();
-    let fetched = fetch_genesis(&a.addr, &trusted_hash).await.unwrap();
-    assert!(fetch_genesis(&a.addr, &[0u8; 64]).await.is_err(), "wrong expected hash is refused");
+    let me = NodeIdentity::generate().unwrap();
+    let fetched = fetch_genesis(&a.addr, &trusted_hash, &me).await.unwrap();
+    assert!(fetch_genesis(&a.addr, &[0u8; 64], &me).await.is_err(), "wrong expected hash is refused");
 
     let d = start(fetched, Role::Full, &[&a.addr]).await;
     wait_until(10, "late joiner synced", || d.core().tip() == a.core().tip()).await;
@@ -192,11 +193,12 @@ impl NodeRpc for Malicious {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forged_block_from_peer_is_rejected_and_struck() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bad_addr = format!("http://{}", listener.local_addr().unwrap());
+    let bad_addr = format!("https://{}", listener.local_addr().unwrap());
+    let bad_identity = NodeIdentity::generate().unwrap();
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(NodeServer::new(Malicious { genesis: genesis(CHAIN) }))
-            .serve_with_incoming(TcpListenerStream::new(listener)),
+            .serve_with_incoming(incoming(listener, bad_identity.server_config().unwrap())),
     );
 
     let honest = start(genesis(CHAIN), Role::Full, &[]).await;
@@ -205,4 +207,21 @@ async fn forged_block_from_peer_is_rejected_and_struck() {
         .await;
     assert_eq!(honest.core().tip().0, 0, "forged block not applied");
     assert_eq!(balance(&honest, 9), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_peer_must_present_the_pinned_node_id() {
+    let a = start(genesis(CHAIN), Role::Validator(validator()), &[]).await;
+    let b = start(genesis(CHAIN), Role::Full, &[]).await;
+    let wrong = format!("{}#{}", a.addr, "00".repeat(32));
+    let err = b.net.connect(&wrong).await.unwrap_err();
+    assert!(err.contains("does not match pinned"), "{err}");
+    assert!(b.net.peers().is_empty());
+
+    let right = format!("{}#{}", a.addr, a.net.node_id());
+    b.net.connect(&right).await.unwrap();
+    let peer = b.net.peers().into_iter().find(|p| p.addr == a.addr).unwrap();
+    assert_eq!(peer.node_id, a.net.node_id());
+    // A learned B's identity from mutual TLS and connected back to the same node.
+    wait_until(10, "a connected back to b", || a.net.peers().iter().any(|p| p.node_id == b.net.node_id())).await;
 }
