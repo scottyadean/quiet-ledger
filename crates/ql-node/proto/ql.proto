@@ -17,7 +17,8 @@ service Node {
   // genesis hash it already trusts.
   rpc GetGenesis(GetGenesisRequest) returns (GenesisResponse);
 
-  // Blocks from `from_height` (inclusive), at most `limit`, in order.
+  // Main-chain blocks after the first locator id the callee has on its main
+  // chain (genesis if none), at most `limit`, in order.
   rpc GetBlocks(GetBlocksRequest) returns (stream BlockMessage);
 
   // Gossip: announce ids of new transfers and the sender's tip. Receivers
@@ -34,8 +35,10 @@ message HandshakeRequest {
   bytes genesis_hash = 3;
   uint64 height = 4;
   bytes tip_hash = 5;
-  // gRPC URL where the caller accepts connections, e.g. http://10.0.0.5:9787
+  // gRPC URL where the caller accepts connections, e.g. https://10.0.0.5:9787
   string listen_addr = 6;
+  // Total difficulty of the caller's main chain, 16 bytes big-endian.
+  bytes cumulative_work = 7;
 }
 
 message HandshakeResponse {
@@ -45,6 +48,7 @@ message HandshakeResponse {
   uint64 height = 4;
   bytes tip_hash = 5;
   string listen_addr = 6;
+  bytes cumulative_work = 7;
 }
 
 message GetGenesisRequest {}
@@ -54,7 +58,8 @@ message GenesisResponse {
 }
 
 message GetBlocksRequest {
-  uint64 from_height = 1;
+  // Block ids, newest first, exponentially sparser back to genesis.
+  repeated bytes locator = 1;
   uint32 limit = 2;
 }
 
@@ -67,6 +72,7 @@ message AnnounceRequest {
   repeated bytes transfer_ids = 2;
   uint64 tip_height = 3;
   bytes tip_hash = 4;
+  bytes cumulative_work = 5;
 }
 
 message AnnounceResponse {}

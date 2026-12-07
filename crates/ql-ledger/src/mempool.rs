@@ -111,20 +111,20 @@ impl Mempool {
         self.pending.iter().take(max).map(|p| p.transfer.clone()).collect()
     }
 
-    /// Rebuild against the ledger after a block was appended: drop transfers the
-    /// block included and any that are no longer valid. Returns how many were dropped
-    /// for being invalid (not counting included ones).
-    pub fn reconcile(&mut self, ledger: &Ledger) -> usize {
-        let included: HashSet<[u8; 64]> =
-            ledger.blocks().last().map(|b| b.transfers.iter().map(SignedTransfer::id).collect()).unwrap_or_default();
+    /// Rebuild against the ledger after its main chain changed. Transfers in
+    /// `returned` (from blocks a reorganization removed) go back in first,
+    /// since they were sent earlier. Anything now invalid is dropped; that
+    /// includes transfers the new blocks included, whose transaction numbers
+    /// are now used. Returns how many transfers remain pending.
+    pub fn reconcile(&mut self, ledger: &Ledger, returned: Vec<SignedTransfer>, now_ms: u64) -> usize {
         let old = std::mem::take(&mut self.pending);
         self.ids.clear();
         self.projected.clear();
         self.per_sender.clear();
 
-        let mut dropped = 0;
-        for p in old {
-            if included.contains(&p.id) {
+        let returned = returned.into_iter().map(|st| PendingTransfer { id: st.id(), transfer: st, received_ms: now_ms });
+        for p in returned.chain(old) {
+            if self.ids.contains(&p.id) || self.pending.len() >= self.limits.max_pending {
                 continue;
             }
             let ok = apply_transfer_rules(
@@ -135,103 +135,74 @@ impl Mempool {
                 SignatureCheck::AlreadyVerified,
             );
             if ok.is_err() {
-                dropped += 1;
                 continue;
             }
             *self.per_sender.entry(p.transfer.transfer.sender).or_default() += 1;
             self.ids.insert(p.id);
             self.pending.push(p);
         }
-        dropped
+        self.pending.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::{Allocation, Genesis, ValidatorKey};
-    use ql_core::{Keypair, Scheme, Transfer, TransferError};
+    use crate::ledger::test_util::*;
+    use ql_core::TransferError;
 
-    const CHAIN: &str = "ql-test";
-
-    fn kp(byte: u8) -> Keypair {
-        Scheme::MlDsa44.keypair_from_seed(vec![byte; 32]).unwrap()
+    fn setup() -> (Ledger, Mempool) {
+        (Ledger::new(genesis(&[(1, 100), (2, 0)])).unwrap(), Mempool::new(MempoolLimits::DEFAULT))
     }
 
-    fn validator() -> Keypair {
-        kp(200)
-    }
-
-    fn signed(from: &Keypair, to: &Keypair, amount: u64, nonce: u64) -> SignedTransfer {
-        let t = Transfer { chain_id: CHAIN.into(), sender: Address::of(from), recipient: Address::of(to), amount, nonce };
-        SignedTransfer::sign(t, from).unwrap()
-    }
-
-    fn setup() -> (Ledger, Mempool, Keypair, Keypair, Keypair) {
-        let (a, b, c) = (kp(1), kp(2), kp(3));
-        let g = Genesis {
-            chain_id: CHAIN.into(),
-            allowed_schemes: vec![Scheme::MlDsa44],
-            validator: ValidatorKey::of(&validator()),
-            allocations: vec![
-                Allocation { address: Address::of(&a), amount: 100 },
-                Allocation { address: Address::of(&b), amount: 0 },
-            ],
-        };
-        (Ledger::new(g).unwrap(), Mempool::new(MempoolLimits::DEFAULT), a, b, c)
-    }
-
-    fn commit(ledger: &mut Ledger, pool: &mut Mempool, max: usize) {
-        let block = ledger.propose_block(pool.select(max), 0, &validator()).unwrap();
-        ledger.append_block(block).unwrap();
-        pool.reconcile(ledger);
+    fn commit(l: &mut Ledger, pool: &mut Mempool, max: usize) {
+        mine_on(l, pool.select(max), 9);
+        pool.reconcile(l, vec![], 0);
     }
 
     #[test]
     fn sequential_nonces_from_one_sender() {
-        let (l, mut p, a, b, _) = setup();
+        let (l, mut p) = setup();
         for n in 0..3 {
-            assert_eq!(p.next_nonce(&l, &Address::of(&a)), n);
-            p.add(&l, signed(&a, &b, 10, n), 0).unwrap();
+            assert_eq!(p.next_nonce(&l, &addr(1)), n);
+            p.add(&l, signed(1, 2, 10, n), 0).unwrap();
         }
         assert_eq!(p.len(), 3);
-        assert_eq!(p.projected_account(&l, &Address::of(&a)).balance, 70);
-        assert_eq!(p.projected_account(&l, &Address::of(&b)).balance, 30);
-        // Ledger itself is unchanged until a block is committed.
-        assert_eq!(l.balance(&Address::of(&a)), 100);
+        assert_eq!(p.projected_account(&l, &addr(1)).balance, 70);
+        assert_eq!(p.projected_account(&l, &addr(2)).balance, 30);
+        assert_eq!(l.balance(&addr(1)), 100, "ledger unchanged until mined");
     }
 
     #[test]
     fn nonce_gap_and_duplicate_rejected() {
-        let (l, mut p, a, b, _) = setup();
-        assert_eq!(p.add(&l, signed(&a, &b, 1, 1), 0), Err(LedgerError::BadNonce { expected: 0, got: 1 }));
-        let tx = signed(&a, &b, 1, 0);
+        let (l, mut p) = setup();
+        assert_eq!(p.add(&l, signed(1, 2, 1, 1), 0), Err(LedgerError::BadNonce { expected: 0, got: 1 }));
+        let tx = signed(1, 2, 1, 0);
         p.add(&l, tx.clone(), 0).unwrap();
         assert_eq!(p.add(&l, tx, 0), Err(LedgerError::DuplicateTransfer));
     }
 
     #[test]
     fn overspend_across_pending_rejected() {
-        let (l, mut p, a, b, _) = setup();
-        p.add(&l, signed(&a, &b, 60, 0), 0).unwrap();
-        assert_eq!(p.add(&l, signed(&a, &b, 60, 1), 0), Err(LedgerError::InsufficientFunds { balance: 40, amount: 60 }));
+        let (l, mut p) = setup();
+        p.add(&l, signed(1, 2, 60, 0), 0).unwrap();
+        assert_eq!(p.add(&l, signed(1, 2, 60, 1), 0), Err(LedgerError::InsufficientFunds { balance: 40, amount: 60 }));
     }
 
     #[test]
     fn spending_pending_incoming_funds_allowed() {
-        let (mut l, mut p, a, b, c) = setup();
-        p.add(&l, signed(&a, &b, 10, 0), 0).unwrap();
-        p.add(&l, signed(&b, &c, 4, 0), 0).unwrap();
+        let (mut l, mut p) = setup();
+        p.add(&l, signed(1, 2, 10, 0), 0).unwrap();
+        p.add(&l, signed(2, 3, 4, 0), 0).unwrap();
         commit(&mut l, &mut p, 100);
-        assert_eq!(l.balance(&Address::of(&b)), 6);
-        assert_eq!(l.balance(&Address::of(&c)), 4);
+        assert_eq!((l.balance(&addr(2)), l.balance(&addr(3))), (6, 4));
         assert!(p.is_empty());
     }
 
     #[test]
     fn bad_signature_rejected_on_admission() {
-        let (l, mut p, a, b, _) = setup();
-        let mut tx = signed(&a, &b, 10, 0);
+        let (l, mut p) = setup();
+        let mut tx = signed(1, 2, 10, 0);
         tx.transfer.amount = 11;
         assert_eq!(p.add(&l, tx, 0), Err(LedgerError::Transfer(TransferError::BadSignature)));
         assert!(p.is_empty());
@@ -239,45 +210,63 @@ mod tests {
 
     #[test]
     fn limits_enforced() {
-        let (l, _, a, b, _) = setup();
+        let (l, _) = setup();
         let mut p = Mempool::new(MempoolLimits { max_pending: 10, max_per_sender: 2 });
-        p.add(&l, signed(&a, &b, 1, 0), 0).unwrap();
-        p.add(&l, signed(&a, &b, 1, 1), 0).unwrap();
-        assert_eq!(p.add(&l, signed(&a, &b, 1, 2), 0), Err(LedgerError::SenderLimit));
-
+        p.add(&l, signed(1, 2, 1, 0), 0).unwrap();
+        p.add(&l, signed(1, 2, 1, 1), 0).unwrap();
+        assert_eq!(p.add(&l, signed(1, 2, 1, 2), 0), Err(LedgerError::SenderLimit));
         let mut p = Mempool::new(MempoolLimits { max_pending: 1, max_per_sender: 10 });
-        p.add(&l, signed(&a, &b, 1, 0), 0).unwrap();
-        assert_eq!(p.add(&l, signed(&a, &b, 1, 1), 0), Err(LedgerError::MempoolFull));
+        p.add(&l, signed(1, 2, 1, 0), 0).unwrap();
+        assert_eq!(p.add(&l, signed(1, 2, 1, 1), 0), Err(LedgerError::MempoolFull));
     }
 
     #[test]
     fn select_takes_oldest_and_leaves_rest_valid() {
-        let (mut l, mut p, a, b, _) = setup();
+        let (mut l, mut p) = setup();
         for n in 0..5 {
-            p.add(&l, signed(&a, &b, 1, n), 0).unwrap();
+            p.add(&l, signed(1, 2, 1, n), 0).unwrap();
         }
         commit(&mut l, &mut p, 2);
-        assert_eq!(l.blocks()[0].transfers.len(), 2);
+        assert_eq!(l.block_at(1).unwrap().transfers.len(), 2);
         assert_eq!(p.len(), 3);
-        assert_eq!(p.next_nonce(&l, &Address::of(&a)), 5);
+        assert_eq!(p.next_nonce(&l, &addr(1)), 5);
         commit(&mut l, &mut p, 100);
-        assert_eq!(l.balance(&Address::of(&b)), 5);
+        assert_eq!(l.balance(&addr(2)), 5);
         assert!(p.is_empty());
     }
 
     #[test]
-    fn reconcile_drops_transfers_invalidated_elsewhere() {
-        // A block produced without this pool (e.g. by another path) spends a's
-        // nonce 0, so the pooled nonce-0 transfer and its dependants become invalid.
-        let (mut l, mut p, a, b, c) = setup();
-        p.add(&l, signed(&a, &b, 10, 0), 0).unwrap();
-        p.add(&l, signed(&a, &b, 10, 1), 0).unwrap();
-        p.add(&l, signed(&b, &c, 1, 0), 0).unwrap();
-        let other = l.propose_block(vec![signed(&a, &c, 95, 0)], 0, &validator()).unwrap();
-        l.append_block(other).unwrap();
-        let dropped = p.reconcile(&l);
-        assert_eq!(dropped, 3);
+    fn reorg_returns_transfers_to_the_pool() {
+        let (mut l, mut p) = setup();
+        p.add(&l, signed(1, 2, 10, 0), 0).unwrap();
+        let a1 = mine_on(&mut l, p.select(10), 9);
+        p.reconcile(&l, vec![], 0);
         assert!(p.is_empty());
-        assert_eq!(p.next_nonce(&l, &Address::of(&a)), 1);
+
+        // A heavier empty branch from genesis orphans a1.
+        let b1 = mine_child(&l, None, vec![], 7, 0);
+        l.add_block(b1.clone(), None).unwrap();
+        let b2 = mine_child(&l, Some(&b1), vec![], 7, 0);
+        let undone = match l.add_block(b2, None).unwrap() {
+            crate::ledger::AddOutcome::Reorganized { undone, .. } => undone,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(undone[0].id(), a1.id());
+        let returned = undone.into_iter().flat_map(|b| b.transfers).collect();
+        assert_eq!(p.reconcile(&l, returned, 0), 1, "the orphaned transfer is pending again");
+        assert_eq!(l.balance(&addr(2)), 0);
+    }
+
+    #[test]
+    fn reconcile_drops_transfers_invalidated_elsewhere() {
+        // A block mined without this pool spends alice's nonce 0, so the pooled
+        // nonce-0 transfer and the transfers depending on it become invalid.
+        let (mut l, mut p) = setup();
+        p.add(&l, signed(1, 2, 10, 0), 0).unwrap();
+        p.add(&l, signed(1, 2, 10, 1), 0).unwrap();
+        p.add(&l, signed(2, 3, 1, 0), 0).unwrap();
+        mine_on(&mut l, vec![signed(1, 3, 95, 0)], 9);
+        assert_eq!(p.reconcile(&l, vec![], 0), 0);
+        assert_eq!(p.next_nonce(&l, &addr(1)), 1);
     }
 }

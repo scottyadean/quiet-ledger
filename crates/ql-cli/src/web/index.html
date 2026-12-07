@@ -155,7 +155,15 @@ const label = (name, addr) => name ? esc(name) : `<span style="font-family:var(-
 const time = (ms) => new Date(ms).toLocaleTimeString();
 const kb = (bytes) => bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
 /** Validator signature bytes per transfer once spread across a block. */
-const perTransferOverhead = (b) => Math.round(b.validator_signature_bytes / Math.max(1, b.transfers.length));
+const UNITS_PER_COIN = 100000000;
+/** Base units as coins, trailing zeros trimmed: 9000000000 -> "90". */
+const coin = (units) => {
+  const whole = Math.floor(units / UNITS_PER_COIN), frac = String(units % UNITS_PER_COIN).padStart(8, "0").replace(/0+$/, "");
+  return fmt(whole) + (frac ? "." + frac : "");
+};
+/** Hashes per second with a unit. */
+const rate = (hps) => hps >= 1e6 ? `${(hps / 1e6).toFixed(2)} MH/s` : hps >= 1e3 ? `${(hps / 1e3).toFixed(1)} kH/s` : `${Math.round(hps)} H/s`;
+const confirmText = (b, s) => b.confirmations >= s.final_confirmations ? "final" : `${b.confirmations} conf`;
 
 async function api(path, body) {
   const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -170,9 +178,11 @@ function renderChips(s) {
     ? `<span class="chip">node <b>${esc(s.role)}</b></span>
        <span class="chip">chain <b>${esc(s.chain_id)}</b></span>
        <span class="chip">height <b>${s.height}</b></span>
-       <span class="chip">supply <b>${fmt(s.total_supply)}</b> units</span>
-       <span class="chip">links <b>SHA-512</b></span>
-       <span class="chip">validator <b>${esc(s.validator_scheme)}</b> ${short(s.validator_public_key, 8)}</span>
+       <span class="chip">difficulty <b>${fmt(s.difficulty)}</b></span>
+       ${s.mining ? `<span class="chip">hashrate <b>${rate(s.mining.hash_rate)}</b></span>` : ""}
+       <span class="chip">issued <b>${coin(s.generated)}</b></span>
+       <span class="chip">next reward <b>${coin(s.next_reward)}</b></span>
+       <span class="chip">PoW <b>SHA-256d</b>, ${s.target_block_secs / 60} min blocks</span>
        <span class="chip">allowed <b>${s.allowed_schemes.map(esc).join(", ")}</b></span>
        ${s.role !== "offline" ? `<span class="chip">peers <b>${s.peers.length}</b></span>` : ""}`
     : `<span class="chip">no ledger yet</span>`;
@@ -185,8 +195,8 @@ function renderWallets(s) {
       <div class="wallet" data-addr="${a.address}">
         <div class="name">${a.name ? esc(a.name) : "external"}</div>
         <div class="addr">${a.address}</div>
-        <div class="bal">${fmt(a.balance)}</div>
-        <div class="pending-bal">${a.pending_balance !== a.balance ? `${fmt(a.pending_balance)} after pending` : ""}</div>
+        <div class="bal">${coin(a.balance)}</div>
+        <div class="pending-bal">${a.pending_balance !== a.balance ? `${coin(a.pending_balance)} after pending` : ""}${a.immature ? ` +${coin(a.immature)} maturing` : ""}</div>
         <div class="meta">${a.scheme ? esc(a.scheme) : "no local key"} &middot; next tx #${a.pending_nonce}</div>
       </div>`).join("")
     : `<div class="empty">No wallets. Run <code>ql demo</code> or <code>ql wallet new alice</code>.</div>`;
@@ -203,7 +213,7 @@ function renderWallets(s) {
 }
 
 function txLine(t) {
-  return `${label(t.from_name, t.from)}<span class="arrow">&rarr;</span>${label(t.to_name, t.to)} <b>${fmt(t.amount)}</b>`;
+  return `${label(t.from_name, t.from)}<span class="arrow">&rarr;</span>${label(t.to_name, t.to)} <b>${coin(t.amount)}</b>`;
 }
 
 function renderChain(s) {
@@ -212,7 +222,7 @@ function renderChain(s) {
     <div class="block genesis ${selected === 0 ? "sel" : ""}" data-h="0">
       <div class="h">Genesis <small>#0</small></div>
       <div class="hash">hash <b>${short(s.genesis_hash)}</b></div>
-      <div class="tx">${s.genesis.map((g) => `${label(g.name, g.address)}: ${fmt(g.balance)}`).join("<br>")}</div>
+      <div class="tx">${s.genesis.length ? s.genesis.map((g) => `${label(g.name, g.address)}: ${coin(g.balance)}`).join("<br>") : "fair launch: no allocations"}</div>
     </div>`];
   for (const b of s.blocks) {
     const isNew = knownHeight >= 0 && b.height > knownHeight;
@@ -220,9 +230,11 @@ function renderChain(s) {
     parts.push(`
       <div class="block ${selected === b.height ? "sel" : ""} ${isNew ? "new" : ""}" data-h="${b.height}">
         <div class="h">Block <small>#${b.height} &middot; ${time(b.timestamp_ms)}</small></div>
-        <div class="hash">prev ${short(b.prev_hash)}</div>
-        <div class="hash">hash <b>${short(b.hash)}</b></div>
-        <div class="hash" style="color:var(--ok)">signed by validator</div>
+        <div class="hash">prev ${short(b.prev_id)}</div>
+        <div class="hash">id <b>${short(b.id)}</b></div>
+        <div class="hash">pow ${short(b.pow_hash, 12)} &middot; diff ${fmt(b.difficulty)}</div>
+        <div class="hash">mined by ${label(b.miner_name, b.miner)} &middot; ${coin(b.reward)}</div>
+        <div class="hash" style="color:${b.confirmations >= s.final_confirmations ? "var(--ok)" : "var(--accent)"}">${confirmText(b, s)}</div>
         <div class="hash">${b.transfers.length} transfer${b.transfers.length === 1 ? "" : "s"} &middot; ${kb(b.size_bytes)}</div>
         <div class="tx">${b.transfers.slice(0, 3).map(txLine).join("<br>")}${b.transfers.length > 3 ? `<br><small style="color:var(--muted)">+${b.transfers.length - 3} more</small>` : ""}</div>
       </div>`);
@@ -239,7 +251,7 @@ function renderDetail(s) {
       <dt>height</dt><dd>0 (genesis)</dd>
       <dt>hash</dt><dd>${s.genesis_hash}</dd>
       <dt>chain id</dt><dd>${esc(s.chain_id)}</dd>
-      <dt>validator</dt><dd>${esc(s.validator_scheme)} ${s.validator_public_key}</dd>
+      <dt>block time</dt><dd>${s.target_block_secs} s target, difficulty adjusts every block (LWMA)</dd>
       <dt>allowed schemes</dt><dd>${s.allowed_schemes.map(esc).join(", ")}</dd>
       ${s.genesis.map((g) => `<dt>${g.name ? esc(g.name) : "allocation"}</dt><dd>${g.address} = ${fmt(g.balance)}</dd>`).join("")}
     </dl>`;
@@ -250,11 +262,16 @@ function renderDetail(s) {
   $("detail").innerHTML = `<dl class="detail">
       <dt>height</dt><dd>${b.height}</dd>
       <dt>time</dt><dd>${new Date(b.timestamp_ms).toISOString()}</dd>
-      <dt>hash</dt><dd>${b.hash}</dd>
-      <dt>prev hash</dt><dd>${b.prev_hash}</dd>
-      <dt>validator sig</dt><dd>${esc(state.validator_scheme)}, ${fmt(b.validator_signature_bytes)} B, <span style="color:var(--ok)">verified against genesis key</span></dd>
+      <dt>id (SHA-512)</dt><dd>${b.id}</dd>
+      <dt>prev id</dt><dd>${b.prev_id}</dd>
+      <dt>pow (SHA-256d)</dt><dd>${b.pow_hash}</dd>
+      <dt>difficulty</dt><dd>${fmt(b.difficulty)} (about ${fmt(b.difficulty)} hashes on average)</dd>
+      <dt>nonce</dt><dd>${b.nonce}</dd>
+      <dt>miner</dt><dd>${b.miner_name ? esc(b.miner_name) + " " : ""}${b.miner}</dd>
+      <dt>reward</dt><dd>${coin(b.reward)} coins, spendable after 60 more blocks</dd>
+      <dt>confirmations</dt><dd>${b.confirmations}${b.confirmations >= state.final_confirmations ? " (final)" : ` of ${state.final_confirmations} for final`}</dd>
       <dt>transfers</dt><dd>${b.transfers.length}</dd>
-      <dt>block size</dt><dd>${fmt(b.size_bytes)} B (validator signature adds ${fmt(perTransferOverhead(b))} B per transfer)</dd>
+      <dt>block size</dt><dd>${fmt(b.size_bytes)} B</dd>
     </dl>
     ${b.transfers.map((t) => `
       <div class="txcard">
@@ -299,19 +316,19 @@ function renderPool(s) {
 
 function renderCountdown() {
   if (!state || state.role === "offline") return;
-  if (!state.producer) {
-    const n = state.mempool.length;
-    $("countdown").innerHTML = `full node &middot; ${n ? `<b>${n}</b> pending, relayed to peers for the validator` : "transfers are relayed to peers for the validator"}`;
-    $("bar").style.width = "0";
-    return;
-  }
-  const p = state.producer;
-  const left = Math.max(0, p.next_block_ms - Date.now());
   const n = state.mempool.length;
-  $("countdown").innerHTML = n
-    ? `<b>${n}</b> pending (${kb(state.pending_bytes)}) &middot; next block in <b>${Math.ceil(left / 1000)}s</b>`
-    : `idle &middot; a block is made every ${p.block_interval_ms / 1000}s when transfers are pending`;
-  $("bar").style.width = n ? `${100 - (left / p.block_interval_ms) * 100}%` : "0";
+  const m = state.mining;
+  $("countdown").innerHTML = m
+    ? `mining with ${m.threads} thread${m.threads === 1 ? "" : "s"} at <b>${rate(m.hash_rate)}</b> &middot; ${m.blocks_found} found &middot; ${n ? `<b>${n}</b> pending go into the next block found` : "no transfers pending"}`
+    : `full node &middot; ${n ? `<b>${n}</b> pending, relayed to miners` : "transfers are relayed to miners"}`;
+  $("bar").style.width = `${blockProgress(state)}%`;
+}
+
+/** Time since the tip block as a percentage of the target block time (capped at 100). */
+function blockProgress(s) {
+  const last = s.blocks.length ? s.blocks[s.blocks.length - 1].timestamp_ms : null;
+  if (last === null || !s.target_block_secs) return 0;
+  return Math.min(100, ((Date.now() - last) / (s.target_block_secs * 1000)) * 100);
 }
 
 /** Flash the change on every wallet whose confirmed balance moved. */
@@ -375,7 +392,7 @@ function showDelta(el, amount, cls) {
   el.classList.add(cls === "neg" ? "flash-out" : "flash-in");
   const d = document.createElement("div");
   d.className = `delta ${cls}`;
-  d.textContent = (cls === "neg" ? "-" : "+") + fmt(amount);
+  d.textContent = (cls === "neg" ? "-" : "+") + coin(amount);
   el.appendChild(d);
   setTimeout(() => el.classList.remove("flash-out", "flash-in"), 1200);
 }

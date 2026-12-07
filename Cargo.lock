@@ -1511,9 +1511,11 @@ dependencies = [
 name = "ql-ledger"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "ql-core",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

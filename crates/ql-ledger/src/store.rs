@@ -1,15 +1,15 @@
 //! Append-only JSON-lines persistence. Line 1 is the genesis, each later line
-//! is one block. Opening a store replays and re-verifies everything from genesis.
+//! is one block in arrival order, side branches included, so replaying the
+//! file reproduces the same block tree and main chain. Opening a store
+//! re-verifies everything from genesis.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ql_core::{Keypair, SignedTransfer};
-
 use crate::block::{Block, Genesis};
 use crate::error::LedgerError;
-use crate::ledger::Ledger;
+use crate::ledger::{AddOutcome, Ledger};
 
 #[derive(Debug)]
 pub struct LedgerStore {
@@ -64,7 +64,7 @@ impl LedgerStore {
                 continue;
             }
             let block: Block = serde_json::from_str(line).map_err(|e| corrupt(i + 1, e))?;
-            ledger.append_block(block).map_err(|e| corrupt(i + 1, e))?;
+            ledger.add_block(block, None).map_err(|e| corrupt(i + 1, e))?;
         }
         Ok(LedgerStore { path, ledger })
     }
@@ -77,23 +77,12 @@ impl LedgerStore {
         &self.path
     }
 
-    /// Validator role: build, validate, persist, and apply a block of transfers.
-    pub fn commit(
-        &mut self,
-        transfers: Vec<SignedTransfer>,
-        timestamp_ms: u64,
-        validator: &Keypair,
-    ) -> Result<Block, LedgerError> {
-        let block = self.ledger.propose_block(transfers, timestamp_ms, validator)?;
-        self.append(block.clone())?;
-        Ok(block)
-    }
-
-    /// Validate a block (e.g. one received from a peer), persist it, then apply it.
-    /// Nothing is written if validation fails.
-    pub fn append(&mut self, block: Block) -> Result<(), LedgerError> {
-        let checked = self.ledger.check_block(&block)?;
-        append_line(&self.path, checked.block())?;
-        self.ledger.apply_checked(checked)
+    /// Validate and add a block (mined here or received from a peer), then
+    /// persist it. Blocks that fail validation are not written. `now` (unix
+    /// seconds) enables the future-timestamp rule.
+    pub fn add_block(&mut self, block: Block, now: Option<u64>) -> Result<AddOutcome, LedgerError> {
+        let outcome = self.ledger.add_block(block.clone(), now)?;
+        append_line(&self.path, &block)?;
+        Ok(outcome)
     }
 }

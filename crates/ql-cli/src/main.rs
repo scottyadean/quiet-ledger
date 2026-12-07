@@ -10,26 +10,30 @@ mod wallet;
 mod web;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
 use ql_core::Scheme;
-
-use crate::node::{Node, Receipt, parse_allocation, run_demo};
-use crate::password::{VALIDATOR_ENV, WALLET_ENV, read_password};
-use ql_node::core::{CoreConfig, Role};
+use ql_core::supply::UNITS_PER_COIN;
+use ql_ledger::PowParams;
+use ql_node::core::CoreConfig;
 use ql_node::net::{NetConfig, fetch_genesis};
 
+use crate::node::{Node, Receipt, parse_allocation, run_demo};
+use crate::password::{WALLET_ENV, read_password};
 use crate::service::{Service, SubmitReceipt};
 
 pub type BoxResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Demo chains start easy so `ql demo` mines its first block in well under a second.
+const DEMO_INITIAL_DIFFICULTY: u64 = 1 << 20;
+
 #[derive(Parser)]
 #[command(
     name = "ql",
-    about = "Quiet Ledger: post-quantum wallet and single-validator ledger",
-    after_help = "Passwords are prompted for, or read from QL_PASSWORD (wallets) and QL_VALIDATOR_PASSWORD (validator key)."
+    about = "Quiet Ledger: post-quantum proof-of-work coin (wallet, node, miner)",
+    after_help = "Wallet passwords are prompted for, or read from QL_PASSWORD."
 )]
 struct Cli {
     /// Directory holding ledger.jsonl and wallets/
@@ -46,22 +50,26 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WalletCmd,
     },
-    /// Create the genesis: ql init --alloc alice=100 --alloc bob=0
+    /// Create a new chain's genesis
     Init {
         #[arg(long, default_value = "ql-local")]
         chain_id: String,
-        /// NAME=AMOUNT or ADDRESS=AMOUNT, repeatable
+        /// Coins that exist before mining: NAME=AMOUNT or ADDRESS=AMOUNT, repeatable.
+        /// Leave out for a fair launch where every coin is mined.
         #[arg(long = "alloc", value_parser = parse_allocation)]
         allocs: Vec<(String, u64)>,
         /// Signature schemes transfers may use (repeatable). Default: all.
         #[arg(long = "allow")]
         allow: Vec<Scheme>,
-        /// Scheme for the validator key, created on first init
-        #[arg(long, default_value = "ml")]
-        validator_scheme: Scheme,
+        /// Target seconds between blocks
+        #[arg(long, default_value_t = PowParams::MAINNET.target_block_secs)]
+        block_secs: u64,
+        /// Difficulty of the first block (later blocks adjust automatically)
+        #[arg(long, default_value_t = PowParams::MAINNET.initial_difficulty)]
+        initial_difficulty: u64,
     },
     /// Sign a transfer. With --node, submit it to a running node's mempool;
-    /// otherwise commit it directly as a one-transfer block.
+    /// otherwise mine it into the next block right here.
     Transfer {
         #[arg(long)]
         from: String,
@@ -70,9 +78,12 @@ enum Cmd {
         to: String,
         #[arg(long)]
         amount: u64,
-        /// URL of a running node, e.g. http://127.0.0.1:8787
+        /// URL of a running node's web API, e.g. http://127.0.0.1:8787
         #[arg(long)]
         node: Option<String>,
+        /// Without --node: who receives the block reward [default: the sender]
+        #[arg(long)]
+        miner: Option<String>,
     },
     /// Create this node's ledger from a peer's genesis, accepted only if it
     /// matches the genesis hash you got from a trusted source
@@ -86,23 +97,21 @@ enum Cmd {
     Genesis,
     /// Show balances (replays the ledger from genesis)
     Balances,
-    /// Print every block
+    /// Print every main-chain block
     Chain,
     /// Compare SLH-DSA-SHA2-128s and ML-DSA-44
     Bench {
         #[arg(long, default_value_t = 10)]
         iterations: u32,
     },
-    /// Run the first milestone: alice=100, bob=0, alice sends bob 10.
-    /// One password protects alice, bob and the validator key.
+    /// Run the first milestone: alice=100, bob=0, alice sends bob 10, mined into
+    /// block 1. Uses 5-minute blocks with an easy starting difficulty.
     Demo {
         #[arg(long, default_value = "slh")]
         scheme: Scheme,
-        #[arg(long, default_value = "ml")]
-        validator_scheme: Scheme,
     },
-    /// Run the node: mempool, block producer (validator only), gRPC peer
-    /// sync and gossip, and the local web UI
+    /// Run a node: mempool, gRPC peer sync and gossip over post-quantum TLS,
+    /// the local web UI, and optionally a miner
     Serve {
         /// Web UI and wallet API port (always bound to 127.0.0.1)
         #[arg(long, default_value_t = 8787)]
@@ -120,15 +129,12 @@ enum Cmd {
         /// optionally pinned to a node id: https://10.0.0.5:9787#<node-id>
         #[arg(long = "peer")]
         peers: Vec<String>,
-        /// Run as a full node even if a validator key is present
+        /// Mine, paying rewards to this wallet name or address
         #[arg(long)]
-        full: bool,
-        /// Seconds between blocks (a block is only made when transfers are pending)
-        #[arg(long, default_value_t = 5)]
-        block_interval: u64,
-        /// Most transfers per block
-        #[arg(long, default_value_t = 256)]
-        max_block_transfers: usize,
+        mine: Option<String>,
+        /// CPU threads for mining
+        #[arg(long, default_value_t = 1)]
+        mine_threads: usize,
     },
 }
 
@@ -142,30 +148,55 @@ enum WalletCmd {
     List,
 }
 
+/// Base units as a decimal coin amount, e.g. 10013580322 -> "100.13580322".
+fn coins(units: u64) -> String {
+    format!("{}.{:08}", units / UNITS_PER_COIN, units % UNITS_PER_COIN)
+}
+
 fn print_receipt(r: &Receipt) {
     println!(
-        "committed block #{} ({}...)\n  tx {}...\n  signature {} B, signed transfer {} B, signed in {:.1} ms\n  validator signed + committed in {:.1} ms (block signature {} B)",
-        r.height, &r.block_hash[..16], &r.tx_id[..16], r.signature_bytes, r.wire_bytes, r.sign_ms, r.commit_ms,
-        r.block_signature_bytes
+        "mined block #{} ({}...) at difficulty {} in {:.0} ms, reward {} coins\n  tx {}...\n  signature {} B, signed transfer {} B, signed in {:.1} ms",
+        r.height,
+        &r.block_id[..16],
+        r.difficulty,
+        r.mine_ms,
+        coins(r.reward),
+        &r.tx_id[..16],
+        r.signature_bytes,
+        r.wire_bytes,
+        r.sign_ms
     );
 }
 
 fn print_submit(r: &SubmitReceipt) {
     println!(
         "submitted to mempool: tx {}... (tx #{}), signature {} B, signed transfer {} B; {} pending",
-        &r.tx_id[..16], r.nonce, r.signature_bytes, r.wire_bytes, r.pending
+        &r.tx_id[..16],
+        r.nonce,
+        r.signature_bytes,
+        r.wire_bytes,
+        r.pending
     );
 }
 
 fn print_balances(node: &Node) -> BoxResult<()> {
     let snap = node.snapshot()?;
-    println!("chain {}  height {}  supply {}", snap.chain_id, snap.height, snap.total_supply);
-    println!("  validator {} {}...", snap.validator_scheme, &snap.validator_public_key[..snap.validator_public_key.len().min(16)]);
+    println!(
+        "chain {}  height {}  difficulty {}  issued {} coins",
+        snap.chain_id,
+        snap.height,
+        snap.difficulty,
+        coins(snap.generated)
+    );
     println!("  allowed schemes: {}", snap.allowed_schemes.join(", "));
     for a in snap.accounts {
+        let immature = if a.immature > 0 { format!("  (+{} maturing)", coins(a.immature)) } else { String::new() };
         println!(
-            "  {:<10} {}  balance {:>6}  next tx #{}",
-            a.name.as_deref().unwrap_or("-"), a.address, a.balance, a.next_nonce
+            "  {:<10} {}  balance {:>6}  next tx #{}{immature}",
+            a.name.as_deref().unwrap_or("-"),
+            a.address,
+            a.balance,
+            a.next_nonce
         );
     }
     Ok(())
@@ -184,47 +215,39 @@ fn run(cli: Cli) -> BoxResult<()> {
                 println!("{:<10} {:<18} {}", w.name, w.scheme.name(), w.address);
             }
         }
-        Cmd::Init { chain_id, allocs, allow, validator_scheme } => {
+        Cmd::Init { chain_id, allocs, allow, block_secs, initial_difficulty } => {
             let allow = if allow.is_empty() { Scheme::ALL.to_vec() } else { allow };
-            let prompt = if node.has_validator() { "Validator password" } else { "New validator password" };
-            let vpw = read_password(VALIDATOR_ENV, prompt, !node.has_validator())?;
-            let store = node.init(&chain_id, &allocs, &allow, validator_scheme, &vpw)?;
+            let pow = PowParams { target_block_secs: block_secs, initial_difficulty };
+            let store = node.init(&chain_id, &allocs, &allow, pow)?;
             println!("created {} with genesis hash {}", store.path().display(), hex::encode(store.ledger().genesis().hash()));
         }
-        Cmd::Transfer { from, to, amount, node: Some(url) } => {
+        Cmd::Transfer { from, to, amount, node: Some(url), .. } => {
             let pw = read_password(WALLET_ENV, &format!("Password for '{from}'"), false)?;
             print_submit(&client::submit_transfer(&node, &url, &from, &pw, &to, amount)?);
         }
-        Cmd::Transfer { from, to, amount, node: None } => {
-            // Fail fast if a node is running, before asking for passwords.
+        Cmd::Transfer { from, to, amount, node: None, miner } => {
+            // Fail fast if a node is running, before asking for a password.
             drop(node.lock()?);
             let pw = read_password(WALLET_ENV, &format!("Password for '{from}'"), false)?;
-            let validator = node.unlock_validator(&read_password(VALIDATOR_ENV, "Validator password", false)?)?;
-            print_receipt(&node.transfer(&from, &pw, &to, amount, &validator)?);
+            print_receipt(&node.transfer(&from, &pw, &to, amount, miner.as_deref())?);
         }
         Cmd::Balances => print_balances(&node)?,
         Cmd::Chain => println!("{}", serde_json::to_string_pretty(&node.snapshot()?.blocks)?),
         Cmd::Bench { iterations } => bench::print_table(&bench::bench_all(iterations)?),
-        Cmd::Demo { scheme, validator_scheme } => {
-            let pw = read_password(WALLET_ENV, "New password for demo wallets and validator", true)?;
-            print_receipt(&run_demo(&node, scheme, validator_scheme, &pw)?);
+        Cmd::Demo { scheme } => {
+            let pw = read_password(WALLET_ENV, "New password for demo wallets", true)?;
+            let pow = PowParams { initial_difficulty: DEMO_INITIAL_DIFFICULTY, ..PowParams::MAINNET };
+            print_receipt(&run_demo(&node, scheme, &pw, pow)?);
             print_balances(&node)?;
         }
-        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, full, block_interval, max_block_transfers } => {
-            let role = if !full && node.has_validator() {
-                // The validator key stays unlocked in memory while the node runs.
-                Role::Validator(node.unlock_validator(&read_password(VALIDATOR_ENV, "Validator password", false)?)?)
-            } else {
-                Role::Full
-            };
-            let core_config = CoreConfig {
-                block_interval: Duration::from_secs(block_interval.max(1)),
-                max_block_transfers: max_block_transfers.max(1),
-                ..CoreConfig::DEFAULT
-            };
+        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, mine, mine_threads } => {
+            let miner = mine.map(|who| node.resolve(&who)).transpose()?;
             let public = public_addr.unwrap_or_else(|| format!("https://127.0.0.1:{p2p_port}"));
-            let identity = std::sync::Arc::new(node.node_identity()?);
-            let svc = Service::start(node, role, core_config, NetConfig::new(public, identity))?;
+            let identity = Arc::new(node.node_identity()?);
+            let svc = Service::start(node, CoreConfig::DEFAULT, NetConfig::new(public, identity))?;
+            if let Some(to) = miner {
+                svc.start_mining(to, mine_threads);
+            }
             tokio::runtime::Runtime::new()?.block_on(run_node(svc, port, &p2p_bind, p2p_port, &peers))?;
         }
         Cmd::Join { peer, genesis_hash } => {
@@ -248,21 +271,19 @@ fn run(cli: Cli) -> BoxResult<()> {
     Ok(())
 }
 
-async fn run_node(svc: std::sync::Arc<Service>, port: u16, bind: &str, p2p_port: u16, peers: &[String]) -> BoxResult<()> {
+async fn run_node(svc: Arc<Service>, port: u16, bind: &str, p2p_port: u16, peers: &[String]) -> BoxResult<()> {
     let listener = tokio::net::TcpListener::bind((bind, p2p_port))
         .await
         .map_err(|e| format!("cannot bind gRPC on {bind}:{p2p_port}: {e}"))?;
     let core = svc.core();
     println!(
-        "{} node, chain '{}' height {}; gRPC over post-quantum TLS on {bind}:{p2p_port}\n  advertised as {}#{}",
-        if core.is_validator() { "validator" } else { "full" },
+        "node on chain '{}' at height {}; gRPC over post-quantum TLS on {bind}:{p2p_port}\n  advertised as {}#{}",
         core.genesis().chain_id,
-        core.tip().0,
+        core.tip().height,
         svc.net().listen_addr(),
         svc.net().node_id()
     );
     svc.net().add_bootstrap(peers);
-    tokio::spawn(core.clone().run_producer());
     let net = svc.net().clone();
     tokio::spawn(async move {
         if let Err(e) = net.run(listener).await {
@@ -276,5 +297,17 @@ fn main() {
     if let Err(e) = run(Cli::parse()) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coin_formatting() {
+        assert_eq!(coins(10_013_580_322), "100.13580322");
+        assert_eq!(coins(150_000_000), "1.50000000");
+        assert_eq!(coins(0), "0.00000000");
     }
 }

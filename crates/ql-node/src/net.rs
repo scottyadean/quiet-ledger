@@ -20,7 +20,7 @@ use tonic::{Request, Response, Status};
 use ql_ledger::{Block, LedgerError};
 use ql_core::SignedTransfer;
 
-use crate::core::{Event, NodeCore, Source};
+use crate::core::{Event, NodeCore, Source, work_from_bytes, work_to_bytes};
 use crate::proto::node_client::NodeClient;
 use crate::proto::node_server::{Node as NodeRpc, NodeServer};
 use crate::proto::{
@@ -30,12 +30,14 @@ use crate::proto::{
 use crate::seen::Id;
 use crate::tls::{NodeIdentity, PeerIdentity, connect_channel, incoming, normalize_addr, parse_peer};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Largest gRPC message accepted or sent. A 256-transfer SLH-DSA block is ~2 MB.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ANNOUNCE_IDS: usize = 1024;
 pub const MAX_GET_TRANSFERS: usize = 512;
 pub const MAX_GET_BLOCKS: u32 = 100;
+/// Most block ids accepted in a sync locator.
+pub const MAX_LOCATOR_IDS: usize = 64;
 
 #[derive(Clone)]
 pub struct NetConfig {
@@ -75,6 +77,7 @@ pub struct PeerInfo {
     pub addr: String,
     pub node_id: String,
     pub height: u64,
+    pub cumulative_work: u128,
     pub strikes: u32,
 }
 
@@ -82,6 +85,7 @@ struct Peer {
     client: NodeClient<Channel>,
     node_id: String,
     height: u64,
+    work: u128,
     strikes: u32,
 }
 
@@ -123,11 +127,14 @@ pub fn is_misbehaviour(e: &LedgerError) -> bool {
     matches!(e, LedgerError::Transfer(_) | LedgerError::WrongChain { .. } | LedgerError::SchemeNotAllowed(_))
 }
 
-/// Should this block error count against the peer? Height or link mismatches
-/// happen honestly when our tip moved during a sync; anything else means the
-/// peer served an invalid block.
+/// Should this block error count against the peer? A block we already have,
+/// one whose parent we lack, or one slightly ahead of our clock can happen
+/// honestly; anything else means the peer served an invalid block.
 pub fn is_block_misbehaviour(e: &LedgerError) -> bool {
-    !matches!(e, LedgerError::BadHeight { .. } | LedgerError::BadPrevHash | LedgerError::Io(_))
+    !matches!(
+        e,
+        LedgerError::DuplicateBlock | LedgerError::UnknownParent | LedgerError::TimestampInFuture | LedgerError::Io(_)
+    )
 }
 
 fn to_id(bytes: &[u8]) -> Option<Id> {
@@ -166,7 +173,13 @@ impl Network {
     pub fn peers(&self) -> Vec<PeerInfo> {
         let mut v: Vec<PeerInfo> = lock(&self.peers)
             .iter()
-            .map(|(a, p)| PeerInfo { addr: a.clone(), node_id: p.node_id.clone(), height: p.height, strikes: p.strikes })
+            .map(|(a, p)| PeerInfo {
+                addr: a.clone(),
+                node_id: p.node_id.clone(),
+                height: p.height,
+                cumulative_work: p.work,
+                strikes: p.strikes,
+            })
             .collect();
         v.sort_by(|a, b| a.addr.cmp(&b.addr));
         v
@@ -178,15 +191,38 @@ impl Network {
 
     fn handshake_request(&self) -> HandshakeRequest {
         let g = self.core.genesis();
-        let (height, tip_hash) = self.core.tip();
+        let tip = self.core.tip();
         HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
             chain_id: g.chain_id.clone(),
             genesis_hash: g.hash(),
-            height,
-            tip_hash,
+            height: tip.height,
+            tip_hash: tip.id.to_vec(),
             listen_addr: self.config.listen_addr.clone(),
+            cumulative_work: work_to_bytes(tip.cumulative_work),
         }
+    }
+
+    /// Announce of `ids` plus our current tip.
+    fn announce_request(&self, transfer_ids: Vec<Vec<u8>>) -> AnnounceRequest {
+        let tip = self.core.tip();
+        AnnounceRequest {
+            from_addr: self.config.listen_addr.clone(),
+            transfer_ids,
+            tip_height: tip.height,
+            tip_hash: tip.id.to_vec(),
+            cumulative_work: work_to_bytes(tip.cumulative_work),
+        }
+    }
+
+    /// Record a peer's reported tip; true if it has more work than our chain.
+    fn note_peer_tip(&self, addr: &str, height: u64, work: u128) -> bool {
+        if let Some(p) = lock(&self.peers).get_mut(addr)
+            && work >= p.work {
+                p.height = height;
+                p.work = work;
+            }
+        work > self.core.tip().cumulative_work
     }
 
     /// Refuse peers on another protocol version, chain or genesis.
@@ -251,12 +287,15 @@ impl Network {
         self.check_identity(resp.protocol_version, &resp.chain_id, &resp.genesis_hash)
             .map_err(|e| format!("refusing {addr}: {e}"))?;
 
-        let ahead = resp.height > self.core.tip().0;
+        let work = work_from_bytes(&resp.cumulative_work);
+        let ahead = work > self.core.tip().cumulative_work;
         if lock(&self.peers).contains_key(&addr) {
             return Ok(());
         }
-        lock(&self.peers)
-            .insert(addr.clone(), Peer { client: client.clone(), node_id: node_id.clone(), height: resp.height, strikes: 0 });
+        lock(&self.peers).insert(
+            addr.clone(),
+            Peer { client: client.clone(), node_id: node_id.clone(), height: resp.height, work, strikes: 0 },
+        );
         println!("peer connected: {addr} node {}... (height {})", &node_id[..16], resp.height);
         // Gossip only announces transfers as they arrive, so offer a new peer
         // everything already pending; it fetches only what it has not seen.
@@ -301,19 +340,22 @@ impl Network {
         }
     }
 
-    /// Download and apply blocks after our tip from `addr` until caught up.
+    /// Download the peer's main chain after the point where it diverges from
+    /// ours (found with a block locator) and add each block. If the peer's
+    /// branch has more work, our main chain reorganizes onto it.
     pub async fn sync_from(self: &Arc<Self>, addr: &str) -> Result<usize, String> {
         let _guard = self.sync_lock.lock().await;
         let mut client = self.client(addr).ok_or_else(|| format!("{addr} is not a peer"))?;
         let mut applied = 0;
         loop {
-            let from = self.core.tip().0 + 1;
+            let locator = self.core.locator().iter().map(|id| id.to_vec()).collect();
             let mut stream = client
-                .get_blocks(GetBlocksRequest { from_height: from, limit: self.config.sync_batch })
+                .get_blocks(GetBlocksRequest { locator, limit: self.config.sync_batch })
                 .await
                 .map_err(|e| e.message().to_string())?
                 .into_inner();
             let mut got = 0;
+            let mut added_this_round = 0;
             while let Some(msg) = stream.message().await.map_err(|e| e.message().to_string())? {
                 got += 1;
                 let block: Block = match serde_json::from_slice(&msg.block_json) {
@@ -325,18 +367,26 @@ impl Network {
                 };
                 let core = self.core.clone();
                 let source = Source::Peer(addr.to_string());
-                let result = tokio::task::spawn_blocking(move || core.apply_block(block, source))
+                // Proof-of-work and signature checks are CPU-bound.
+                let result = tokio::task::spawn_blocking(move || core.submit_block(block, source))
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Err(e) = result {
-                    if is_block_misbehaviour(&e) {
-                        self.strike(addr, &format!("invalid block: {e}"));
+                match result {
+                    Ok(_) => {
+                        applied += 1;
+                        added_this_round += 1;
                     }
-                    return Err(format!("block rejected: {e}"));
+                    Err(LedgerError::DuplicateBlock) => {}
+                    Err(e) => {
+                        if is_block_misbehaviour(&e) {
+                            self.strike(addr, &format!("invalid block: {e}"));
+                        }
+                        return Err(format!("block rejected: {e}"));
+                    }
                 }
-                applied += 1;
             }
-            if got < self.config.sync_batch {
+            // Done when the peer has nothing more, or a full batch taught us nothing new.
+            if got < self.config.sync_batch || added_this_round == 0 {
                 return Ok(applied);
             }
         }
@@ -354,9 +404,7 @@ impl Network {
         if node_id != caller_id {
             return;
         }
-        if let Some(p) = lock(&self.peers).get_mut(&from) {
-            p.height = p.height.max(req.tip_height);
-        }
+        let ahead = self.note_peer_tip(&from, req.tip_height, work_from_bytes(&req.cumulative_work));
 
         let wanted: Vec<Id> = req
             .transfer_ids
@@ -373,7 +421,7 @@ impl Network {
             }
         }
 
-        if req.tip_height > self.core.tip().0 {
+        if ahead {
             self.sync_logged(&from).await;
         }
     }
@@ -430,10 +478,9 @@ impl Network {
     }
 
     fn announce(self: &Arc<Self>, batch: &[Event]) {
-        let (tip_height, tip_hash) = self.core.tip();
-        let new_block_sources: Vec<&Source> = batch
+        let new_tip_sources: Vec<&Source> = batch
             .iter()
-            .filter_map(|e| if let Event::NewBlock { source, .. } = e { Some(source) } else { None })
+            .filter_map(|e| if let Event::NewTip { source, .. } = e { Some(source) } else { None })
             .collect();
         let targets: Vec<(String, NodeClient<Channel>)> =
             lock(&self.peers).iter().map(|(a, p)| (a.clone(), p.client.clone())).collect();
@@ -448,16 +495,11 @@ impl Network {
                 })
                 .take(MAX_ANNOUNCE_IDS)
                 .collect();
-            let tell_block = new_block_sources.iter().any(|s| **s != from_peer);
-            if ids.is_empty() && !tell_block {
+            let tell_tip = new_tip_sources.iter().any(|s| **s != from_peer);
+            if ids.is_empty() && !tell_tip {
                 continue;
             }
-            let req = AnnounceRequest {
-                from_addr: self.config.listen_addr.clone(),
-                transfer_ids: ids,
-                tip_height,
-                tip_hash: tip_hash.clone(),
-            };
+            let req = self.announce_request(ids);
             let net = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = client.announce(req).await {
@@ -473,14 +515,8 @@ impl Network {
         if ids.is_empty() {
             return;
         }
-        let (tip_height, tip_hash) = self.core.tip();
         for chunk in ids.chunks(MAX_ANNOUNCE_IDS) {
-            let req = AnnounceRequest {
-                from_addr: self.config.listen_addr.clone(),
-                transfer_ids: chunk.to_vec(),
-                tip_height,
-                tip_hash: tip_hash.clone(),
-            };
+            let req = self.announce_request(chunk.to_vec());
             let (net, addr, mut client) = (self.clone(), addr.to_string(), client.clone());
             tokio::spawn(async move {
                 if let Err(e) = client.announce(req).await {
@@ -512,11 +548,8 @@ impl Network {
         for (addr, mut client) in targets {
             match client.handshake(self.handshake_request()).await {
                 Ok(resp) => {
-                    let h = resp.into_inner().height;
-                    if let Some(p) = lock(&self.peers).get_mut(&addr) {
-                        p.height = h;
-                    }
-                    if h > self.core.tip().0 {
+                    let resp = resp.into_inner();
+                    if self.note_peer_tip(&addr, resp.height, work_from_bytes(&resp.cumulative_work)) {
                         self.sync_logged(&addr).await;
                     }
                     // Re-offer pending transfers in case an earlier announce was lost.
@@ -593,6 +626,7 @@ impl NodeRpc for GrpcNode {
             genesis_hash: ours.genesis_hash,
             height: ours.height,
             tip_hash: ours.tip_hash,
+            cumulative_work: ours.cumulative_work,
             listen_addr: ours.listen_addr,
         }))
     }
@@ -605,11 +639,15 @@ impl NodeRpc for GrpcNode {
 
     async fn get_blocks(&self, req: Request<GetBlocksRequest>) -> Result<Response<BlockStream>, Status> {
         let req = req.into_inner();
+        if req.locator.len() > MAX_LOCATOR_IDS {
+            return Err(Status::invalid_argument(format!("at most {MAX_LOCATOR_IDS} locator ids")));
+        }
+        let locator: Vec<Id> = req.locator.iter().filter_map(|b| to_id(b)).collect();
         let limit = req.limit.clamp(1, MAX_GET_BLOCKS) as usize;
         let msgs: Vec<Result<BlockMessage, Status>> = self
             .net
             .core
-            .blocks_from(req.from_height.max(1), limit)
+            .blocks_after(&locator, limit)
             .iter()
             .map(|b| json(b).map(|block_json| BlockMessage { block_json }))
             .collect();
@@ -674,10 +712,12 @@ mod tests {
         assert!(is_misbehaviour(&LedgerError::Transfer(TransferError::BadSignature)));
         assert!(!is_misbehaviour(&LedgerError::BadNonce { expected: 1, got: 0 }));
         assert!(!is_misbehaviour(&LedgerError::InsufficientFunds { balance: 0, amount: 1 }));
-        assert!(is_block_misbehaviour(&LedgerError::BadValidatorSignature));
-        assert!(is_block_misbehaviour(&LedgerError::BadBlockHash));
-        assert!(!is_block_misbehaviour(&LedgerError::BadHeight { expected: 2, got: 3 }));
-        assert!(!is_block_misbehaviour(&LedgerError::BadPrevHash));
+        assert!(is_block_misbehaviour(&LedgerError::InsufficientWork));
+        assert!(is_block_misbehaviour(&LedgerError::BadReward { expected: 1, got: 2 }));
+        assert!(is_block_misbehaviour(&LedgerError::BadNonce { expected: 1, got: 0 }));
+        assert!(!is_block_misbehaviour(&LedgerError::DuplicateBlock));
+        assert!(!is_block_misbehaviour(&LedgerError::UnknownParent));
+        assert!(!is_block_misbehaviour(&LedgerError::TimestampInFuture));
     }
 
     #[test]

@@ -5,12 +5,17 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use ql_core::{Address, Keypair, Scheme, SignedTransfer, Transfer};
-use ql_ledger::{Allocation, Genesis, LedgerStore, ValidatorKey};
+use ql_core::{Address, Scheme, SignedTransfer, Transfer};
+use ql_ledger::{Allocation, Genesis, LedgerStore, PowParams, mine_next};
 
 use crate::BoxResult;
 use crate::keystore::KdfParams;
 use crate::metrics::{now_ms, timed};
+
+/// Current unix time in seconds.
+pub fn now_secs() -> u64 {
+    now_ms() / 1000
+}
 use crate::views::{Snapshot, build_snapshot, empty_snapshot};
 use crate::wallet::{Wallet, validate_name};
 
@@ -19,17 +24,18 @@ pub struct Node {
     kdf: KdfParams,
 }
 
-/// Result of a committed transfer, for display.
+/// Result of a transfer mined directly (no running node), for display.
 #[derive(Debug, Serialize)]
 pub struct Receipt {
     pub height: u64,
-    pub block_hash: String,
+    pub block_id: String,
     pub tx_id: String,
     pub sign_ms: f64,
-    pub commit_ms: f64,
+    pub mine_ms: f64,
+    pub difficulty: u64,
+    pub reward: u64,
     pub signature_bytes: usize,
     pub wire_bytes: usize,
-    pub block_signature_bytes: usize,
 }
 
 /// Exclusive lock on a data directory, held by whichever process writes the
@@ -71,34 +77,6 @@ impl Node {
 
     pub fn ledger_path(&self) -> PathBuf {
         self.data_dir.join("ledger.jsonl")
-    }
-
-    fn validator_path(&self) -> PathBuf {
-        self.data_dir.join("validator.json")
-    }
-
-    pub fn has_validator(&self) -> bool {
-        self.validator_path().exists()
-    }
-
-    /// Unlock the validator key, creating it with `scheme` if none exists.
-    /// It is stored apart from wallets so it is never used to spend.
-    pub fn validator_or_create(&self, scheme: Scheme, password: &str) -> BoxResult<Keypair> {
-        if self.has_validator() {
-            return self.unlock_validator(password);
-        }
-        std::fs::create_dir_all(&self.data_dir)?;
-        let kp = scheme.generate()?;
-        Wallet::create("validator", kp.clone(), password, self.kdf)?.save(&self.validator_path())?;
-        Ok(kp)
-    }
-
-    pub fn unlock_validator(&self, password: &str) -> BoxResult<Keypair> {
-        let path = self.validator_path();
-        if !path.exists() {
-            return Err(format!("no validator key at {}", path.display()).into());
-        }
-        Wallet::load(&path)?.unlock(password)
     }
 
     fn wallets_dir(&self) -> PathBuf {
@@ -153,33 +131,30 @@ impl Node {
         Ok(self.wallet(who)?.address)
     }
 
+    /// Create a new chain. `allocations` are coins that exist before mining
+    /// (leave empty for a fair launch).
     pub fn init(
         &self,
         chain_id: &str,
         allocations: &[(String, u64)],
         allowed_schemes: &[Scheme],
-        validator_scheme: Scheme,
-        validator_password: &str,
+        pow: PowParams,
     ) -> BoxResult<LedgerStore> {
-        let _lock = self.lock()?;
-        if self.is_initialized() {
-            return Err(format!("{} already exists", self.ledger_path().display()).into());
-        }
         let allocations = allocations
             .iter()
             .map(|(who, amount)| Ok(Allocation { address: self.resolve(who)?, amount: *amount }))
             .collect::<BoxResult<Vec<_>>>()?;
-        let validator = self.validator_or_create(validator_scheme, validator_password)?;
         let genesis = Genesis {
             chain_id: chain_id.to_string(),
             allowed_schemes: allowed_schemes.to_vec(),
-            validator: ValidatorKey::of(&validator),
+            pow,
+            timestamp: now_secs(),
             allocations,
         };
-        Ok(LedgerStore::create(self.ledger_path(), genesis)?)
+        self.init_from_genesis(genesis)
     }
 
-    /// Create this node's ledger from a genesis obtained from a peer.
+    /// Create this node's ledger from a genesis (new, or obtained from a peer).
     pub fn init_from_genesis(&self, genesis: Genesis) -> BoxResult<LedgerStore> {
         let _lock = self.lock()?;
         if self.is_initialized() {
@@ -217,36 +192,33 @@ impl Node {
         Ok((signed?, sign_ms))
     }
 
-    /// Without a running node: sign a transfer and commit it straight away as a
-    /// one-transfer block signed by `validator`.
-    pub fn transfer(
-        &self,
-        from: &str,
-        password: &str,
-        to: &str,
-        amount: u64,
-        validator: &Keypair,
-    ) -> BoxResult<Receipt> {
+    /// Without a running node: sign a transfer and mine it into the next block
+    /// here, paying the block reward to `miner` (default: the sender).
+    pub fn transfer(&self, from: &str, password: &str, to: &str, amount: u64, miner: Option<&str>) -> BoxResult<Receipt> {
         let _lock = self.lock()?;
         let sender = self.wallet(from)?.address;
         let recipient = self.resolve(to)?;
+        let miner = miner.map(|m| self.resolve(m)).transpose()?.unwrap_or(sender);
         let mut store = self.open()?;
         let ledger = store.ledger();
         let (chain_id, nonce) = (ledger.chain_id().to_string(), ledger.next_nonce(&sender));
         let (signed, sign_ms) = self.sign_transfer(from, password, recipient, amount, &chain_id, nonce)?;
         let (signature_bytes, wire_bytes, tx_id) = (signed.signature.len(), signed.wire_size(), hex::encode(signed.id()));
-        let (block, commit_ms) = timed(|| store.commit(vec![signed], now_ms(), validator));
+        let (block, mine_ms) = timed(|| mine_next(store.ledger(), vec![signed], miner, now_secs()));
         let block = block?;
-        Ok(Receipt {
-            height: block.height,
-            block_hash: hex::encode(&block.hash),
+        let receipt = Receipt {
+            height: block.height(),
+            block_id: hex::encode(block.id()),
             tx_id,
             sign_ms,
-            commit_ms,
+            mine_ms,
+            difficulty: block.header.difficulty,
+            reward: block.header.reward,
             signature_bytes,
             wire_bytes,
-            block_signature_bytes: block.validator_signature.len(),
-        })
+        };
+        store.add_block(block, Some(now_secs()))?;
+        Ok(receipt)
     }
 
     /// View of the ledger on disk (no mempool).
@@ -270,10 +242,9 @@ pub fn parse_allocation(s: &str) -> Result<(String, u64), String> {
     Ok((who.to_string(), amount))
 }
 
-/// Create the milestone setup: alice (100) and bob (0), then alice sends bob 10.
-/// Wallets use `scheme`; the validator uses `validator_scheme`; all schemes are allowed.
-/// One password protects all three demo keys.
-pub fn run_demo(node: &Node, scheme: Scheme, validator_scheme: Scheme, password: &str) -> BoxResult<Receipt> {
+/// Create the milestone setup: alice (100) and bob (0), then alice sends bob 10,
+/// mined into block 1. One password protects both demo wallets.
+pub fn run_demo(node: &Node, scheme: Scheme, password: &str, pow: PowParams) -> BoxResult<Receipt> {
     if node.is_initialized() {
         return Err(format!("{} already exists; use a fresh --data dir", node.ledger_path().display()).into());
     }
@@ -282,27 +253,27 @@ pub fn run_demo(node: &Node, scheme: Scheme, validator_scheme: Scheme, password:
             node.create_wallet(name, scheme, password)?;
         }
     }
-    node.init("ql-local", &[("alice".into(), 100), ("bob".into(), 0)], &Scheme::ALL, validator_scheme, password)?;
-    let validator = node.unlock_validator(password)?;
-    node.transfer("alice", password, "bob", 10, &validator)
+    node.init("ql-local", &[("alice".into(), 100), ("bob".into(), 0)], &Scheme::ALL, pow)?;
+    node.transfer("alice", password, "bob", 10, None)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::keystore::TEST_PARAMS;
 
-    const PW: &str = "password123";
+    pub const PW: &str = "password123";
+    /// Instant mining for tests.
+    pub const TEST_POW: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 16 };
 
-    fn node(dir: &Path) -> Node {
+    pub fn node(dir: &Path) -> Node {
         Node::new(dir).with_kdf(TEST_PARAMS)
     }
 
-    fn demo(dir: &Path) -> (Node, Keypair) {
+    pub fn demo(dir: &Path) -> Node {
         let n = node(dir);
-        run_demo(&n, Scheme::MlDsa44, Scheme::MlDsa44, PW).unwrap();
-        let v = n.unlock_validator(PW).unwrap();
-        (n, v)
+        run_demo(&n, Scheme::MlDsa44, PW, TEST_POW).unwrap();
+        n
     }
 
     #[test]
@@ -319,59 +290,46 @@ mod tests {
 
         let reopened = node(dir.path());
         let snap = reopened.snapshot().unwrap();
-        let bal = |n: &str| snap.accounts.iter().find(|a| a.name.as_deref() == Some(n)).unwrap().balance;
-        assert_eq!((bal("alice"), bal("bob")), (90, 10));
+        let acct = |n: &str| snap.accounts.iter().find(|a| a.name.as_deref() == Some(n)).unwrap();
+        assert_eq!((acct("alice").balance, acct("bob").balance), (90, 10));
+        assert!(acct("alice").immature > 0, "alice mined block 1; its reward is not spendable yet");
         assert_eq!(snap.height, 1);
-        assert_eq!(snap.blocks[0].prev_hash, snap.genesis_hash);
-        assert_eq!(snap.blocks[0].validator_signature_bytes, 2420);
+        assert_eq!(snap.blocks[0].prev_id, snap.genesis_hash);
         assert_eq!(snap.allowed_schemes.len(), 2);
         assert_eq!(snap.accounts[0].address.len(), 64, "32-byte addresses");
-        assert!(run_demo(&reopened, Scheme::MlDsa44, Scheme::MlDsa44, PW).is_err());
+        assert!(run_demo(&reopened, Scheme::MlDsa44, PW, TEST_POW).is_err());
     }
 
     #[test]
     fn transfer_errors_surface() {
         let dir = tempfile::tempdir().unwrap();
-        let (n, v) = demo(dir.path());
-        assert!(n.transfer("bob", PW, "alice", 11, &v).unwrap_err().to_string().contains("insufficient"));
-        assert!(n.transfer("carol", PW, "alice", 1, &v).is_err());
-        assert!(n.transfer("../alice", PW, "bob", 1, &v).is_err());
-        n.transfer("bob", PW, "alice", 10, &v).unwrap();
-        assert_eq!(n.open().unwrap().ledger().blocks().len(), 2);
+        let n = demo(dir.path());
+        assert!(n.transfer("bob", PW, "alice", 11, None).unwrap_err().to_string().contains("insufficient"));
+        assert!(n.transfer("carol", PW, "alice", 1, None).is_err());
+        assert!(n.transfer("../alice", PW, "bob", 1, None).is_err());
+        let r = n.transfer("bob", PW, "alice", 10, Some("alice")).unwrap();
+        assert_eq!(r.height, 2);
+        assert_eq!(n.open().unwrap().ledger().height(), 2);
     }
 
     #[test]
     fn wrong_password_cannot_spend() {
         let dir = tempfile::tempdir().unwrap();
-        let (n, v) = demo(dir.path());
-        let err = n.transfer("alice", "not-the-password", "bob", 1, &v).unwrap_err().to_string();
+        let n = demo(dir.path());
+        let err = n.transfer("alice", "not-the-password", "bob", 1, None).unwrap_err().to_string();
         assert!(err.contains("wrong password"), "{err}");
-        assert!(n.unlock_validator("not-the-password").is_err());
-        assert_eq!(n.open().unwrap().ledger().blocks().len(), 1);
-    }
-
-    #[test]
-    fn validator_key_is_separate_and_required() {
-        let dir = tempfile::tempdir().unwrap();
-        let (n, _) = demo(dir.path());
-        assert!(n.wallets().unwrap().iter().all(|w| w.name != "validator"));
-        assert!(n.wallet("validator").is_err());
-
-        // A different validator key cannot extend the chain.
-        let impostor = Scheme::MlDsa44.generate().unwrap();
-        let err = n.transfer("alice", PW, "bob", 1, &impostor).unwrap_err().to_string();
-        assert!(err.contains("not this chain's validator"), "{err}");
+        assert_eq!(n.open().unwrap().ledger().height(), 1);
     }
 
     #[test]
     fn lock_is_exclusive() {
         let dir = tempfile::tempdir().unwrap();
-        let (n, v) = demo(dir.path());
+        let n = demo(dir.path());
         let held = n.lock().unwrap();
-        let err = n.transfer("alice", PW, "bob", 1, &v).unwrap_err().to_string();
+        let err = n.transfer("alice", PW, "bob", 1, None).unwrap_err().to_string();
         assert!(err.contains("--node"), "{err}");
         drop(held);
-        n.transfer("alice", PW, "bob", 1, &v).unwrap();
+        n.transfer("alice", PW, "bob", 1, None).unwrap();
     }
 
     #[test]
@@ -381,9 +339,8 @@ mod tests {
         n.create_wallet("a", Scheme::SlhDsaSha2_128s, PW).unwrap();
         n.create_wallet("b", Scheme::MlDsa44, PW).unwrap();
         assert!(n.create_wallet("b", Scheme::MlDsa44, PW).is_err(), "no overwrite");
-        n.init("c", &[("a".into(), 10)], &[Scheme::MlDsa44], Scheme::MlDsa44, PW).unwrap();
-        let v = n.unlock_validator(PW).unwrap();
-        let err = n.transfer("a", PW, "b", 1, &v).unwrap_err().to_string();
+        n.init("c", &[("a".into(), 10)], &[Scheme::MlDsa44], TEST_POW).unwrap();
+        let err = n.transfer("a", PW, "b", 1, None).unwrap_err().to_string();
         assert!(err.contains("not allowed"), "{err}");
     }
 }

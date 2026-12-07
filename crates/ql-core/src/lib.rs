@@ -8,5 +8,5 @@ pub mod supply;
 pub mod transfer;
 
 pub use scheme::{Keypair, Scheme, SchemeError};
-pub use supply::{MAX_SUPPLY_UNITS, UNITS_PER_COIN};
+pub use supply::{MAX_SUPPLY_UNITS, UNITS_PER_COIN, block_reward};
 pub use transfer::{Address, SignedTransfer, Transfer, TransferError};

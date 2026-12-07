@@ -1,13 +1,22 @@
-//! Genesis and block structures, linked by SHA-512 and signed by the validator.
+//! Genesis and proof-of-work blocks.
+//!
+//! A block's id is SHA-512 of its header (used for linking, like every other
+//! ledger hash). Its proof of work is SHA-256d of the same header bytes,
+//! checked against the header's difficulty.
 
 use serde::{Deserialize, Serialize};
 
 use ql_core::hash::{len_prefixed, sha512};
-use ql_core::{Address, Keypair, Scheme, SignedTransfer};
+use ql_core::{Address, Scheme, SignedTransfer};
 
-const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v2";
-const BLOCK_DOMAIN: &[u8] = b"QL-BLOCK-v2";
-const BLOCK_SIG_DOMAIN: &[u8] = b"QL-BLOCK-SIG-v1";
+use crate::pow::{meets_difficulty, pow_hash};
+
+const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v3";
+const HEADER_DOMAIN: &[u8] = b"QL-HEADER-v1";
+const TRANSFERS_DOMAIN: &[u8] = b"QL-TRANSFERS-v1";
+pub const HEADER_VERSION: u32 = 1;
+
+pub type BlockId = [u8; 64];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
@@ -15,104 +24,217 @@ pub struct Allocation {
     pub amount: u64,
 }
 
-/// Public identity of the block producer. Kept separate from wallet keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValidatorKey {
-    pub scheme: Scheme,
-    #[serde(with = "ql_core::hex_bytes")]
-    pub public_key: Vec<u8>,
+/// Consensus parameters fixed at genesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowParams {
+    /// Target seconds between blocks (300 on mainnet).
+    pub target_block_secs: u64,
+    /// Difficulty of the first block; later blocks follow LWMA.
+    pub initial_difficulty: u64,
 }
 
-impl ValidatorKey {
-    pub fn of(kp: &Keypair) -> Self {
-        ValidatorKey { scheme: kp.scheme, public_key: kp.public.clone() }
-    }
-
-    pub fn matches(&self, kp: &Keypair) -> bool {
-        self.scheme == kp.scheme && self.public_key == kp.public
-    }
+impl PowParams {
+    pub const MAINNET: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 1 << 24 };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Genesis {
     pub chain_id: String,
-    /// Signature schemes transfers may use. Removing one is a governed change.
+    /// Signature schemes transfers may use.
     pub allowed_schemes: Vec<Scheme>,
-    pub validator: ValidatorKey,
+    pub pow: PowParams,
+    /// Unix seconds; the first block must be later than this.
+    pub timestamp: u64,
+    /// Coins that exist before mining (empty for a fair launch).
     pub allocations: Vec<Allocation>,
 }
 
 impl Genesis {
-    /// Height-0 hash that the first block links to. Commits to every field.
-    pub fn hash(&self) -> Vec<u8> {
+    /// Id that block 1 links to. Commits to every field.
+    pub fn id(&self) -> BlockId {
         let mut parts: Vec<Vec<u8>> = vec![
             GENESIS_DOMAIN.to_vec(),
             len_prefixed(self.chain_id.as_bytes()),
             len_prefixed(&self.allowed_schemes.iter().map(|s| s.tag()).collect::<Vec<u8>>()),
-            vec![self.validator.scheme.tag()],
-            len_prefixed(&self.validator.public_key),
+            self.pow.target_block_secs.to_be_bytes().to_vec(),
+            self.pow.initial_difficulty.to_be_bytes().to_vec(),
+            self.timestamp.to_be_bytes().to_vec(),
         ];
         for a in &self.allocations {
             parts.push(a.address.0.to_vec());
             parts.push(a.amount.to_be_bytes().to_vec());
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-        sha512(&refs).to_vec()
+        sha512(&refs)
+    }
+
+    pub fn hash(&self) -> Vec<u8> {
+        self.id().to_vec()
+    }
+
+    /// Coins allocated at genesis.
+    pub fn allocated(&self) -> u64 {
+        ql_core::supply::total_supply(self.allocations.iter().map(|a| a.amount)).unwrap_or(u64::MAX)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Block {
+pub struct BlockHeader {
+    pub version: u32,
     pub height: u64,
-    pub timestamp_ms: u64,
     #[serde(with = "ql_core::hex_bytes")]
-    pub prev_hash: Vec<u8>,
+    pub prev_id: Vec<u8>,
+    /// Unix seconds.
+    pub timestamp: u64,
+    pub difficulty: u64,
+    /// Receives `reward`, credited `COINBASE_MATURITY` blocks later.
+    pub miner: Address,
+    pub reward: u64,
+    /// Commitment to the ordered list of transfer ids.
+    #[serde(with = "ql_core::hex_bytes")]
+    pub transfers_root: Vec<u8>,
+    pub nonce: u64,
+}
+
+impl BlockHeader {
+    /// Deterministic encoding hashed for both the id and the proof of work.
+    /// The nonce is last so a miner can rewrite only the final 8 bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_DOMAIN.len() + 4 + 8 + 68 + 8 + 8 + 32 + 8 + 68 + 8);
+        out.extend_from_slice(HEADER_DOMAIN);
+        out.extend_from_slice(&self.version.to_be_bytes());
+        out.extend_from_slice(&self.height.to_be_bytes());
+        out.extend_from_slice(&len_prefixed(&self.prev_id));
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+        out.extend_from_slice(&self.difficulty.to_be_bytes());
+        out.extend_from_slice(&self.miner.0);
+        out.extend_from_slice(&self.reward.to_be_bytes());
+        out.extend_from_slice(&len_prefixed(&self.transfers_root));
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+        out
+    }
+
+    pub fn id(&self) -> BlockId {
+        sha512(&[&self.bytes()])
+    }
+
+    pub fn pow_hash(&self) -> [u8; 32] {
+        pow_hash(&self.bytes())
+    }
+
+    pub fn meets_difficulty(&self) -> bool {
+        meets_difficulty(&self.pow_hash(), self.difficulty)
+    }
+}
+
+/// Length of the nonce, the last field of `BlockHeader::bytes()`.
+pub const NONCE_LEN: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    pub header: BlockHeader,
     pub transfers: Vec<SignedTransfer>,
-    #[serde(with = "ql_core::hex_bytes")]
-    pub hash: Vec<u8>,
-    /// Validator signature over the block hash.
-    #[serde(with = "ql_core::hex_bytes")]
-    pub validator_signature: Vec<u8>,
+}
+
+/// Commitment to the ordered transfer ids.
+pub fn transfers_root(transfers: &[SignedTransfer]) -> Vec<u8> {
+    let ids: Vec<[u8; 64]> = transfers.iter().map(SignedTransfer::id).collect();
+    let mut parts: Vec<&[u8]> = vec![TRANSFERS_DOMAIN];
+    parts.extend(ids.iter().map(|i| i.as_slice()));
+    sha512(&parts).to_vec()
 }
 
 impl Block {
-    /// Build a block, compute its hash, and sign it with the validator key.
-    pub fn build(
-        height: u64,
-        timestamp_ms: u64,
-        prev_hash: Vec<u8>,
-        transfers: Vec<SignedTransfer>,
-        validator: &Keypair,
-    ) -> Result<Self, ql_core::SchemeError> {
-        let hash = Self::compute_hash(height, timestamp_ms, &prev_hash, &transfers);
-        let validator_signature = validator.scheme.sign(&validator.secret, &Self::signing_message(&hash))?;
-        Ok(Block { height, timestamp_ms, prev_hash, transfers, hash, validator_signature })
+    pub fn id(&self) -> BlockId {
+        self.header.id()
     }
 
-    /// SHA-512(domain || height || timestamp || prev_hash || transfer ids...).
-    pub fn compute_hash(height: u64, timestamp_ms: u64, prev_hash: &[u8], transfers: &[SignedTransfer]) -> Vec<u8> {
-        let ids: Vec<[u8; 64]> = transfers.iter().map(SignedTransfer::id).collect();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(4 + ids.len());
-        let h = height.to_be_bytes();
-        let t = timestamp_ms.to_be_bytes();
-        parts.extend([BLOCK_DOMAIN, &h, &t, prev_hash]);
-        parts.extend(ids.iter().map(|id| id.as_slice()));
-        sha512(&parts).to_vec()
+    pub fn height(&self) -> u64 {
+        self.header.height
     }
 
-    /// Domain-separated message the validator signs, so a block signature can
-    /// never be confused with a transfer signature.
-    fn signing_message(hash: &[u8]) -> Vec<u8> {
-        [BLOCK_SIG_DOMAIN, hash].concat()
+    pub fn transfers_root_is_valid(&self) -> bool {
+        transfers_root(&self.transfers) == self.header.transfers_root
     }
 
-    pub fn hash_is_valid(&self) -> bool {
-        Self::compute_hash(self.height, self.timestamp_ms, &self.prev_hash, &self.transfers) == self.hash
+    /// On-ledger size: header plus transfers.
+    pub fn size_bytes(&self) -> usize {
+        self.header.bytes().len() + self.transfers.iter().map(SignedTransfer::wire_size).sum::<usize>()
+    }
+}
+
+/// Search nonces for a header meeting its difficulty, starting at `start` and
+/// trying at most `attempts`. Returns the winning nonce. The header bytes are
+/// built once; only the trailing nonce bytes change per attempt.
+pub fn mine(header: &BlockHeader, start: u64, attempts: u64) -> Option<u64> {
+    let mut bytes = header.bytes();
+    let at = bytes.len() - NONCE_LEN;
+    let mut nonce = start;
+    for _ in 0..attempts {
+        bytes[at..].copy_from_slice(&nonce.to_be_bytes());
+        if meets_difficulty(&pow_hash(&bytes), header.difficulty) {
+            return Some(nonce);
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(difficulty: u64) -> BlockHeader {
+        BlockHeader {
+            version: HEADER_VERSION,
+            height: 1,
+            prev_id: vec![7; 64],
+            timestamp: 1_000,
+            difficulty,
+            miner: Address([1; 32]),
+            reward: 5,
+            transfers_root: transfers_root(&[]),
+            nonce: 0,
+        }
     }
 
-    pub fn signature_is_valid(&self, validator: &ValidatorKey) -> bool {
-        validator
-            .scheme
-            .verify(&validator.public_key, &Self::signing_message(&self.hash), &self.validator_signature)
+    #[test]
+    fn nonce_is_the_trailing_bytes() {
+        let mut h = header(1);
+        let a = h.bytes();
+        h.nonce = 0x0102030405060708;
+        let b = h.bytes();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[..a.len() - NONCE_LEN], b[..b.len() - NONCE_LEN]);
+        assert_eq!(&b[b.len() - NONCE_LEN..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn mining_finds_a_valid_nonce() {
+        let mut h = header(1_000);
+        let nonce = mine(&h, 0, 1_000_000).expect("difficulty 1000 is easy");
+        h.nonce = nonce;
+        assert!(h.meets_difficulty());
+        h.nonce = nonce.wrapping_add(1);
+        // Almost certainly not valid at the next nonce; check the id changes at least.
+        assert_ne!(h.id(), { let mut g = h.clone(); g.nonce = nonce; g.id() });
+    }
+
+    #[test]
+    fn header_fields_all_change_the_id() {
+        let base = header(5);
+        let variants = [
+            BlockHeader { height: 2, ..base.clone() },
+            BlockHeader { prev_id: vec![8; 64], ..base.clone() },
+            BlockHeader { timestamp: 1_001, ..base.clone() },
+            BlockHeader { difficulty: 6, ..base.clone() },
+            BlockHeader { miner: Address([2; 32]), ..base.clone() },
+            BlockHeader { reward: 6, ..base.clone() },
+            BlockHeader { transfers_root: vec![0; 64], ..base.clone() },
+            BlockHeader { nonce: 1, ..base.clone() },
+        ];
+        for v in variants {
+            assert_ne!(v.id(), base.id());
+        }
     }
 }

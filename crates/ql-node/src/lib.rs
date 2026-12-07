@@ -2,6 +2,7 @@
 //! protocol for sync and gossip.
 
 pub mod core;
+pub mod mining;
 pub mod net;
 pub mod seen;
 pub mod tls;
