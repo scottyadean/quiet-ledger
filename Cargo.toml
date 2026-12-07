@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/ql-core", "crates/ql-ledger", "crates/ql-cli", "crates/ql-node"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+# Post-quantum signing is very slow without optimization; keep dependencies
+# optimized even in dev/test builds.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test.package."*"]
+opt-level = 3

@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quiet Ledger</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel-2: #1e222b; --line: #2a2f3a;
+    --text: #e6e8ec; --muted: #8a92a3; --accent: #d9b45a; --accent-2: #f0d48a;
+    --ok: #5fbf8f; --bad: #e0675f; --link: #6aa6e8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: .02em; }
+  header h1 span { color: var(--accent); }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip { background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); }
+  .chip b { color: var(--text); font-weight: 600; }
+  main { padding: 20px 24px 48px; display: grid; gap: 20px; max-width: 1280px; margin: 0 auto; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+  .top { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
+  @media (max-width: 860px) { .top { grid-template-columns: 1fr; } }
+  .wallets { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+  .wallet { position: relative; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 12px; transition: border-color .3s; }
+  .wallet.flash-out { border-color: var(--bad); }
+  .wallet.flash-in { border-color: var(--ok); }
+  .wallet .name { font-weight: 600; }
+  .wallet .addr { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
+  .wallet .bal { font-size: 28px; font-weight: 600; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
+  .wallet .meta { font-size: 12px; color: var(--muted); }
+  .delta { position: absolute; top: 10px; right: 12px; font-weight: 600; font-variant-numeric: tabular-nums; animation: rise 1.6s ease-out forwards; }
+  .delta.neg { color: var(--bad); } .delta.pos { color: var(--ok); }
+  @keyframes rise { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(-18px); } }
+  form { display: grid; gap: 10px; }
+  label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  select, input { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: inherit; }
+  button { background: var(--accent); color: #1a1508; border: 0; border-radius: 6px; padding: 9px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { background: var(--accent-2); }
+  button:disabled { opacity: .5; cursor: wait; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  .status { min-height: 40px; font-size: 13px; color: var(--muted); }
+  .status.ok { color: var(--ok); } .status.err { color: var(--bad); }
+  .chain { display: flex; align-items: stretch; overflow-x: auto; padding: 4px 2px 12px; gap: 0; }
+  .block { flex: 0 0 190px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; transition: border-color .2s, transform .2s; }
+  .block:hover { border-color: var(--muted); }
+  .block.sel { border-color: var(--accent); }
+  .block.genesis { border-style: dashed; }
+  .block.new { animation: slidein .6s ease-out; }
+  @keyframes slidein { from { opacity: 0; transform: translateX(30px); } to { opacity: 1; transform: none; } }
+  .block .h { font-weight: 600; display: flex; justify-content: space-between; }
+  .block .h small { color: var(--muted); font-weight: 400; }
+  .block .hash { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .block .hash b { color: var(--accent); font-weight: 400; }
+  .block .tx { margin-top: 8px; font-size: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .link { flex: 0 0 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); font-size: 10px; font-family: var(--mono); }
+  .link::before { content: ""; display: block; width: 100%; height: 2px; background: linear-gradient(90deg, var(--line), var(--accent)); margin-bottom: 4px; }
+  .detail { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; font-size: 13px; }
+  .detail dt { color: var(--muted); }
+  .detail dd { margin: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .txcard { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; }
+  .arrow { color: var(--accent); padding: 0 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .empty { color: var(--muted); }
+  code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  .coin { position: fixed; width: 18px; height: 18px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, var(--accent-2), var(--accent) 60%, #8a6c22); box-shadow: 0 0 12px rgba(217,180,90,.6); z-index: 10; pointer-events: none; transition: transform .9s cubic-bezier(.5,0,.2,1), opacity .2s; }
+  .pending-bal { font-size: 12px; color: var(--accent); min-height: 18px; }
+  .pool-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .pool-head h2 { margin: 0; }
+  .countdown { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .countdown b { color: var(--accent); }
+  .bar { height: 3px; background: var(--panel-2); border-radius: 2px; overflow: hidden; margin-bottom: 12px; }
+  .bar > div { height: 100%; background: var(--accent); transition: width 1s linear; }
+  .pool { display: flex; flex-wrap: wrap; gap: 8px; min-height: 40px; }
+  .ptx { background: var(--panel-2); border: 1px dashed var(--accent); border-radius: 6px; padding: 6px 10px; font-size: 12px; animation: slidein .4s ease-out; }
+  .ptx small { color: var(--muted); }
+  .bench-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .bench-head h2 { margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Quiet <span>Ledger</span></h1>
+  <div class="chips" id="chips"></div>
+</header>
+
+<main>
+  <div class="top">
+    <section>
+      <h2>Wallets</h2>
+      <div class="wallets" id="wallets"></div>
+    </section>
+    <section>
+      <h2>Send</h2>
+      <form id="send">
+        <label>From <select id="from"></select></label>
+        <label>To <select id="to"></select></label>
+        <label>Amount (units) <input id="amount" type="number" min="1" step="1" value="10"></label>
+        <label>Sender wallet password <input id="password" type="password" autocomplete="current-password" required></label>
+        <button id="sendBtn" type="submit">Sign and submit</button>
+        <div class="status" id="status"></div>
+      </form>
+    </section>
+  </div>
+
+  <section id="poolSection">
+    <div class="pool-head">
+      <h2>Mempool</h2>
+      <div class="countdown" id="countdown"></div>
+    </div>
+    <div class="bar"><div id="bar" style="width:0"></div></div>
+    <div class="pool" id="pool"></div>
+  </section>
+
+  <section id="peerSection">
+    <h2>Peers</h2>
+    <div id="peers"></div>
+  </section>
+
+  <section>
+    <h2>Chain</h2>
+    <div class="chain" id="chain"></div>
+  </section>
+
+  <section>
+    <h2>Block detail</h2>
+    <div id="detail" class="empty">Select a block.</div>
+  </section>
+
+  <section>
+    <div class="bench-head">
+      <h2>Signature benchmark</h2>
+      <button class="ghost" id="benchBtn">Run (5 iterations)</button>
+    </div>
+    <div id="bench" class="empty">Compares SLH-DSA-SHA2-128s with ML-DSA-44 on this machine.</div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+let selected = null;
+let knownHeight = -1;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const short = (h, n = 8) => (h ? h.slice(0, n) : "");
+const fmt = (n) => Number(n).toLocaleString();
+const label = (name, addr) => name ? esc(name) : `<span style="font-family:var(--mono)">${short(addr, 10)}</span>`;
+const time = (ms) => new Date(ms).toLocaleTimeString();
+const kb = (bytes) => bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+/** Validator signature bytes per transfer once spread across a block. */
+const perTransferOverhead = (b) => Math.round(b.validator_signature_bytes / Math.max(1, b.transfers.length));
+
+async function api(path, body) {
+  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function renderChips(s) {
+  $("chips").innerHTML = s.initialized
+    ? `<span class="chip">node <b>${esc(s.role)}</b></span>
+       <span class="chip">chain <b>${esc(s.chain_id)}</b></span>
+       <span class="chip">height <b>${s.height}</b></span>
+       <span class="chip">supply <b>${fmt(s.total_supply)}</b> units</span>
+       <span class="chip">links <b>SHA-512</b></span>
+       <span class="chip">validator <b>${esc(s.validator_scheme)}</b> ${short(s.validator_public_key, 8)}</span>
+       <span class="chip">allowed <b>${s.allowed_schemes.map(esc).join(", ")}</b></span>
+       ${s.role !== "offline" ? `<span class="chip">peers <b>${s.peers.length}</b></span>` : ""}`
+    : `<span class="chip">no ledger yet</span>`;
+}
+
+function renderWallets(s) {
+  const named = s.accounts.filter((a) => a.name);
+  $("wallets").innerHTML = s.accounts.length
+    ? s.accounts.map((a) => `
+      <div class="wallet" data-addr="${a.address}">
+        <div class="name">${a.name ? esc(a.name) : "external"}</div>
+        <div class="addr">${a.address}</div>
+        <div class="bal">${fmt(a.balance)}</div>
+        <div class="pending-bal">${a.pending_balance !== a.balance ? `${fmt(a.pending_balance)} after pending` : ""}</div>
+        <div class="meta">${a.scheme ? esc(a.scheme) : "no local key"} &middot; next tx #${a.pending_nonce}</div>
+      </div>`).join("")
+    : `<div class="empty">No wallets. Run <code>ql demo</code> or <code>ql wallet new alice</code>.</div>`;
+
+  for (const id of ["from", "to"]) {
+    const sel = $(id);
+    const prev = sel.value;
+    const list = id === "from" ? named : s.accounts;
+    sel.innerHTML = list.map((a) => `<option value="${a.name || a.address}">${a.name ? esc(a.name) : short(a.address, 12)}</option>`).join("");
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+  if ($("from").value === $("to").value && $("to").options.length > 1) $("to").selectedIndex = ($("from").selectedIndex + 1) % $("to").options.length;
+  $("sendBtn").disabled = !s.initialized || named.length === 0;
+}
+
+function txLine(t) {
+  return `${label(t.from_name, t.from)}<span class="arrow">&rarr;</span>${label(t.to_name, t.to)} <b>${fmt(t.amount)}</b>`;
+}
+
+function renderChain(s) {
+  if (!s.initialized) { $("chain").innerHTML = `<div class="empty">Run <code>ql demo</code> to create a genesis.</div>`; return; }
+  const parts = [`
+    <div class="block genesis ${selected === 0 ? "sel" : ""}" data-h="0">
+      <div class="h">Genesis <small>#0</small></div>
+      <div class="hash">hash <b>${short(s.genesis_hash)}</b></div>
+      <div class="tx">${s.genesis.map((g) => `${label(g.name, g.address)}: ${fmt(g.balance)}`).join("<br>")}</div>
+    </div>`];
+  for (const b of s.blocks) {
+    const isNew = knownHeight >= 0 && b.height > knownHeight;
+    parts.push(`<div class="link">prev</div>`);
+    parts.push(`
+      <div class="block ${selected === b.height ? "sel" : ""} ${isNew ? "new" : ""}" data-h="${b.height}">
+        <div class="h">Block <small>#${b.height} &middot; ${time(b.timestamp_ms)}</small></div>
+        <div class="hash">prev ${short(b.prev_hash)}</div>
+        <div class="hash">hash <b>${short(b.hash)}</b></div>
+        <div class="hash" style="color:var(--ok)">signed by validator</div>
+        <div class="hash">${b.transfers.length} transfer${b.transfers.length === 1 ? "" : "s"} &middot; ${kb(b.size_bytes)}</div>
+        <div class="tx">${b.transfers.slice(0, 3).map(txLine).join("<br>")}${b.transfers.length > 3 ? `<br><small style="color:var(--muted)">+${b.transfers.length - 3} more</small>` : ""}</div>
+      </div>`);
+  }
+  $("chain").innerHTML = parts.join("");
+  $("chain").querySelectorAll(".block").forEach((el) => el.addEventListener("click", () => { selected = Number(el.dataset.h); render(); }));
+  if (knownHeight >= 0 && s.height > knownHeight) $("chain").scrollLeft = $("chain").scrollWidth;
+}
+
+function renderDetail(s) {
+  if (selected === null || !s.initialized) { $("detail").innerHTML = `<div class="empty">Select a block.</div>`; return; }
+  if (selected === 0) {
+    $("detail").innerHTML = `<dl class="detail">
+      <dt>height</dt><dd>0 (genesis)</dd>
+      <dt>hash</dt><dd>${s.genesis_hash}</dd>
+      <dt>chain id</dt><dd>${esc(s.chain_id)}</dd>
+      <dt>validator</dt><dd>${esc(s.validator_scheme)} ${s.validator_public_key}</dd>
+      <dt>allowed schemes</dt><dd>${s.allowed_schemes.map(esc).join(", ")}</dd>
+      ${s.genesis.map((g) => `<dt>${g.name ? esc(g.name) : "allocation"}</dt><dd>${g.address} = ${fmt(g.balance)}</dd>`).join("")}
+    </dl>`;
+    return;
+  }
+  const b = s.blocks.find((x) => x.height === selected);
+  if (!b) { $("detail").innerHTML = ""; return; }
+  $("detail").innerHTML = `<dl class="detail">
+      <dt>height</dt><dd>${b.height}</dd>
+      <dt>time</dt><dd>${new Date(b.timestamp_ms).toISOString()}</dd>
+      <dt>hash</dt><dd>${b.hash}</dd>
+      <dt>prev hash</dt><dd>${b.prev_hash}</dd>
+      <dt>validator sig</dt><dd>${esc(state.validator_scheme)}, ${fmt(b.validator_signature_bytes)} B, <span style="color:var(--ok)">verified against genesis key</span></dd>
+      <dt>transfers</dt><dd>${b.transfers.length}</dd>
+      <dt>block size</dt><dd>${fmt(b.size_bytes)} B (validator signature adds ${fmt(perTransferOverhead(b))} B per transfer)</dd>
+    </dl>
+    ${b.transfers.map((t) => `
+      <div class="txcard">
+        <div style="margin-bottom:8px">${txLine(t)}</div>
+        <dl class="detail">
+          <dt>tx id</dt><dd>${t.id}</dd>
+          <dt>from</dt><dd>${t.from}</dd>
+          <dt>to</dt><dd>${t.to}</dd>
+          <dt>tx number</dt><dd>${t.nonce}</dd>
+          <dt>chain id</dt><dd>${esc(t.chain_id)}</dd>
+          <dt>scheme</dt><dd>${esc(t.scheme)}</dd>
+          <dt>public key</dt><dd>${fmt(t.public_key_bytes)} B</dd>
+          <dt>signature</dt><dd>${fmt(t.signature_bytes)} B</dd>
+          <dt>on-ledger size</dt><dd>${fmt(t.wire_bytes)} B</dd>
+          <dt>verified</dt><dd style="color:var(--ok)">yes, on every replay from genesis</dd>
+        </dl>
+      </div>`).join("")}`;
+}
+
+function renderPeers(s) {
+  const running = s.role !== "offline";
+  $("peerSection").style.display = running ? "" : "none";
+  if (!running) return;
+  const me = `<div class="meta">this node: <code>${esc(s.p2p_addr)}</code> (gRPC)</div>`;
+  $("peers").innerHTML = me + (s.peers.length
+    ? `<table style="margin-top:8px"><tr><th>peer</th><th>height</th><th>status</th></tr>
+        ${s.peers.map((p) => `<tr><td style="font-family:var(--mono)">${esc(p.addr)}</td><td>${p.height}</td>
+          <td>${p.height < s.height ? "behind" : p.height > s.height ? "ahead (syncing)" : "in sync"}${p.strikes ? `, ${p.strikes} strike${p.strikes === 1 ? "" : "s"}` : ""}</td></tr>`).join("")}
+      </table>`
+    : `<div class="empty" style="margin-top:8px">No peers. Start another node with <code>--peer ${esc(s.p2p_addr)}</code>.</div>`);
+}
+
+function renderPool(s) {
+  const running = s.role !== "offline";
+  $("poolSection").style.display = running ? "" : "none";
+  if (!running) return;
+  $("pool").innerHTML = s.mempool.length
+    ? s.mempool.map((p) => `<div class="ptx">${txLine(p)} <small>tx #${p.nonce} &middot; ${kb(p.wire_bytes)}</small></div>`).join("")
+    : `<div class="empty">No pending transfers.</div>`;
+  renderCountdown();
+}
+
+function renderCountdown() {
+  if (!state || state.role === "offline") return;
+  if (!state.producer) {
+    const n = state.mempool.length;
+    $("countdown").innerHTML = `full node &middot; ${n ? `<b>${n}</b> pending, relayed to peers for the validator` : "transfers are relayed to peers for the validator"}`;
+    $("bar").style.width = "0";
+    return;
+  }
+  const p = state.producer;
+  const left = Math.max(0, p.next_block_ms - Date.now());
+  const n = state.mempool.length;
+  $("countdown").innerHTML = n
+    ? `<b>${n}</b> pending (${kb(state.pending_bytes)}) &middot; next block in <b>${Math.ceil(left / 1000)}s</b>`
+    : `idle &middot; a block is made every ${p.block_interval_ms / 1000}s when transfers are pending`;
+  $("bar").style.width = n ? `${100 - (left / p.block_interval_ms) * 100}%` : "0";
+}
+
+/** Flash the change on every wallet whose confirmed balance moved. */
+function flashBalanceChanges(prev, next) {
+  if (!prev) return;
+  const before = new Map(prev.accounts.map((a) => [a.address, a.balance]));
+  for (const a of next.accounts) {
+    const d = a.balance - (before.get(a.address) ?? 0);
+    if (d !== 0) showDelta(document.querySelector(`.wallet[data-addr="${a.address}"]`), Math.abs(d), d < 0 ? "neg" : "pos");
+  }
+}
+
+function render() {
+  renderChips(state);
+  renderWallets(state);
+  renderPool(state);
+  renderPeers(state);
+  renderChain(state);
+  renderDetail(state);
+  knownHeight = state.height;
+}
+
+async function refresh() {
+  try {
+    const s = await api("/api/state");
+    const changed = JSON.stringify(s) !== JSON.stringify(state);
+    if (!changed) return;
+    if (state && s.height > state.height) selected = s.height;
+    if (selected === null && s.initialized) selected = s.height;
+    const prev = state;
+    state = s;
+    render();
+    flashBalanceChanges(prev, s);
+  } catch (e) {
+    $("status").className = "status err";
+    $("status").textContent = "Cannot load state: " + e.message;
+  }
+}
+
+function cardFor(who) {
+  const acct = state.accounts.find((a) => a.name === who || a.address === who);
+  return acct && document.querySelector(`.wallet[data-addr="${acct.address}"]`);
+}
+
+function flyCoin(fromEl, toEl) {
+  if (!fromEl || !toEl) return;
+  const a = fromEl.getBoundingClientRect(), b = toEl.getBoundingClientRect();
+  const coin = document.createElement("div");
+  coin.className = "coin";
+  coin.style.left = a.left + a.width / 2 - 9 + "px";
+  coin.style.top = a.top + a.height / 2 - 9 + "px";
+  document.body.appendChild(coin);
+  requestAnimationFrame(() => {
+    coin.style.transform = `translate(${b.left - a.left + (b.width - a.width) / 2}px, ${b.top - a.top + (b.height - a.height) / 2}px)`;
+  });
+  setTimeout(() => coin.remove(), 1000);
+}
+
+function showDelta(el, amount, cls) {
+  if (!el) return;
+  el.classList.add(cls === "neg" ? "flash-out" : "flash-in");
+  const d = document.createElement("div");
+  d.className = `delta ${cls}`;
+  d.textContent = (cls === "neg" ? "-" : "+") + fmt(amount);
+  el.appendChild(d);
+  setTimeout(() => el.classList.remove("flash-out", "flash-in"), 1200);
+}
+
+$("send").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const from = $("from").value, to = $("to").value, amount = Number($("amount").value), password = $("password").value;
+  const fromAcct = state.accounts.find((a) => a.name === from);
+  $("sendBtn").disabled = true;
+  $("status").className = "status";
+  $("status").textContent = `Unlocking wallet and signing with ${fromAcct?.scheme || "wallet key"}...`;
+  try {
+    const r = await api("/api/transfer", { from, password, to, amount });
+    flyCoin(cardFor(from), $("pool"));
+    setTimeout(refresh, 900);
+    $("password").value = "";
+    $("status").className = "status ok";
+    $("status").textContent = `In the mempool as tx #${r.nonce} (${r.pending} pending). Signature ${fmt(r.signature_bytes)} B, signed in ${r.sign_ms.toFixed(1)} ms. Balances update when the next block is made.`;
+  } catch (e) {
+    $("status").className = "status err";
+    $("status").textContent = "Rejected: " + e.message;
+  } finally {
+    $("sendBtn").disabled = false;
+  }
+});
+
+$("benchBtn").addEventListener("click", async () => {
+  $("benchBtn").disabled = true;
+  $("bench").className = "empty";
+  $("bench").textContent = "Running... SLH-DSA signing is slow, this can take several seconds.";
+  try {
+    const rows = await api("/api/bench", { iterations: 5 });
+    $("bench").className = "";
+    $("bench").innerHTML = `<table>
+      <tr><th>scheme</th><th>public key</th><th>signature</th><th>signed transfer</th><th>sign (mean)</th><th>verify (mean)</th><th>verify/s</th></tr>
+      ${rows.map((r) => `<tr><td>${esc(r.scheme)}</td><td>${fmt(r.public_key_bytes)} B</td><td>${fmt(r.signature_bytes)} B</td>
+        <td>${fmt(r.signed_transfer_bytes)} B</td><td>${r.sign_ms_mean.toFixed(2)} ms</td><td>${r.verify_ms_mean.toFixed(3)} ms</td>
+        <td>${fmt(Math.round(r.verify_per_sec))}</td></tr>`).join("")}
+    </table>`;
+  } catch (e) {
+    $("bench").textContent = "Benchmark failed: " + e.message;
+  } finally {
+    $("benchBtn").disabled = false;
+  }
+});
+
+refresh();
+setInterval(refresh, 1500);
+setInterval(renderCountdown, 250);
+</script>
+</body>
+</html>

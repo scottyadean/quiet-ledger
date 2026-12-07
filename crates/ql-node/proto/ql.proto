@@ -1,0 +1,80 @@
+// Quiet Ledger node-to-node protocol.
+//
+// Ledger objects (genesis, blocks, transfers) travel as JSON in `bytes`
+// fields. Protobuf bytes are never hashed or signed: a receiver parses the
+// object and recomputes every hash and signature from its fields, so the
+// encoding used on the wire cannot change what is valid.
+syntax = "proto3";
+
+package ql.v1;
+
+service Node {
+  // Exchange chain identity and tip. Peers on a different chain or genesis
+  // are refused. The caller's listen address lets the callee connect back.
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+
+  // Genesis for bootstrapping a new node. The caller checks it against a
+  // genesis hash it already trusts.
+  rpc GetGenesis(GetGenesisRequest) returns (GenesisResponse);
+
+  // Blocks from `from_height` (inclusive), at most `limit`, in order.
+  rpc GetBlocks(GetBlocksRequest) returns (stream BlockMessage);
+
+  // Gossip: announce ids of new transfers and the sender's tip. Receivers
+  // fetch only what they do not have.
+  rpc Announce(AnnounceRequest) returns (AnnounceResponse);
+
+  // Fetch full transfers by id from the peer's mempool.
+  rpc GetTransfers(GetTransfersRequest) returns (GetTransfersResponse);
+}
+
+message HandshakeRequest {
+  uint32 protocol_version = 1;
+  string chain_id = 2;
+  bytes genesis_hash = 3;
+  uint64 height = 4;
+  bytes tip_hash = 5;
+  // gRPC URL where the caller accepts connections, e.g. http://10.0.0.5:9787
+  string listen_addr = 6;
+}
+
+message HandshakeResponse {
+  uint32 protocol_version = 1;
+  string chain_id = 2;
+  bytes genesis_hash = 3;
+  uint64 height = 4;
+  bytes tip_hash = 5;
+  string listen_addr = 6;
+}
+
+message GetGenesisRequest {}
+
+message GenesisResponse {
+  bytes genesis_json = 1;
+}
+
+message GetBlocksRequest {
+  uint64 from_height = 1;
+  uint32 limit = 2;
+}
+
+message BlockMessage {
+  bytes block_json = 1;
+}
+
+message AnnounceRequest {
+  string from_addr = 1;
+  repeated bytes transfer_ids = 2;
+  uint64 tip_height = 3;
+  bytes tip_hash = 4;
+}
+
+message AnnounceResponse {}
+
+message GetTransfersRequest {
+  repeated bytes ids = 1;
+}
+
+message GetTransfersResponse {
+  repeated bytes transfer_json = 1;
+}
