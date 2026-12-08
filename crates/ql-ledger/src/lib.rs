@@ -1,16 +1,25 @@
-//! Proof-of-work ledger: genesis, blocks, the block tree with most-work fork
-//! choice, account state with undo for reorganizations, the mempool, and
+//! Proof-of-work ledger with checkpoint finality: genesis, blocks, the block
+//! tree with justified-first fork choice, account state with undo for reorganizations, the mempool, and
 //! replay from an append-only file.
 
 mod block;
 mod error;
+pub mod finality;
 mod ledger;
 mod mempool;
 pub mod pow;
+pub mod randomx;
 mod store;
+mod votepool;
 
-pub use block::{Allocation, Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, PowParams, mine, transfers_root};
+pub use block::{
+    Allocation, Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_VOTES, MineRound,
+    PowParams, evidence_root, mine, mine_with, transfers_root, votes_root,
+};
 pub use error::LedgerError;
-pub use ledger::{Account, AddOutcome, Ledger, MAX_BLOCK_TRANSFERS, mine_next};
+pub use finality::{Checkpoint, FinalityCertificate, FinalityError, FinalityParams, FinalityState, SignedVote, SlashEvidence, Vote};
+pub use ledger::{Account, AddOutcome, Ledger, MAX_BLOCK_TRANSFERS, Prepared, mine_next};
 pub use mempool::{Mempool, MempoolLimits, PendingTransfer};
-pub use store::LedgerStore;
+pub use randomx::Seed;
+pub use store::{LedgerStore, RecordSink, certificate_path};
+pub use votepool::{VoteAdmit, VotePool};

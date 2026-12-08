@@ -1,18 +1,37 @@
-//! Proof-of-work chain state: a tree of every valid block, the branch with
-//! the most cumulative work as the main chain, and account state at its tip.
-//! Each main-chain block keeps undo data so the node can switch branches
-//! (reorganize) when a branch with more work appears.
+//! Proof-of-work chain state with checkpoint finality: a tree of every
+//! valid block, the active chain chosen by fork choice, and account state
+//! at its tip. Each active-chain block keeps undo data so the node can
+//! switch branches (reorganize).
+//!
+//! Fork choice (Casper FFG on proof of work): a branch must contain the
+//! node's finalized boundary; among those, the branch whose own votes
+//! justify the highest checkpoint wins, then the one with the most work,
+//! then the first seen. The boundary only ever rises.
+//!
+//! Adding a block is two steps so a store can persist it in between:
+//! `prepare` runs every check without changing anything, and `commit`
+//! stores the block and runs fork choice.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use ql_core::supply::{block_reward, credit, debit, within_cap};
-use ql_core::{Address, SignedTransfer};
+use ql_core::{Address, SignedTransfer, TxKind};
 
-use crate::block::{Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, transfers_root};
-use crate::error::LedgerError;
-use crate::pow::{
-    COINBASE_MATURITY, FUTURE_TIME_LIMIT_SECS, LWMA_WINDOW, MEDIAN_TIME_WINDOW, median, next_difficulty,
+use crate::block::{
+    Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_VOTES, evidence_root,
+    transfers_root, votes_root,
 };
+use crate::error::LedgerError;
+use crate::finality::{
+    CertLink, Checkpoint, FinalityCertificate, FinalityError, FinalityState, MAX_VALIDATORS, SignedVote,
+    SlashEvidence, ValidatorSet, slash_reward,
+};
+use crate::pow::{
+    COINBASE_MATURITY, FUTURE_TIME_LIMIT_SECS, LWMA_WINDOW, MEDIAN_TIME_WINDOW, meets_difficulty, median, next_difficulty,
+    seed_height, seed_key,
+};
+use crate::randomx::Seed;
 
 /// Most transfers in one block (a fixed cap until a fee market exists).
 pub const MAX_BLOCK_TRANSFERS: usize = 256;
@@ -36,6 +55,9 @@ pub(crate) fn apply_transfer_rules(
     sig: SignatureCheck,
 ) -> Result<(), LedgerError> {
     let t = &st.transfer;
+    if t.kind != TxKind::Transfer {
+        return Err(LedgerError::StakingDisabled);
+    }
     if t.chain_id != genesis.chain_id {
         return Err(LedgerError::WrongChain { expected: genesis.chain_id.clone(), got: t.chain_id.clone() });
     }
@@ -58,28 +80,31 @@ pub(crate) fn apply_transfer_rules(
     if sig == SignatureCheck::Verify {
         st.verify()?;
     }
-    overlay.insert(t.sender, Account { balance: new_sender_balance, next_nonce: sender.next_nonce + 1 });
+    overlay.insert(t.sender, Account { balance: new_sender_balance, next_nonce: sender.next_nonce + 1, ..sender });
     overlay.insert(t.recipient, Account { balance: new_recipient_balance, ..recipient });
     Ok(())
 }
 
-/// Per-account state: balance and the next expected transaction number.
+/// Per-account state: spendable balance, the next expected transaction
+/// number, and coins locked as genesis voting stake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Account {
     pub balance: u64,
     pub next_nonce: u64,
+    /// Genesis voting stake: locked for this protocol version, zero once slashed.
+    pub locked: u64,
 }
 
-/// What adding a block did to the main chain.
+/// What adding a block did to the active chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddOutcome {
-    /// The block extended the main chain.
+    /// The block extended the active chain.
     Extended,
-    /// The main chain switched to the block's branch. `undone` are the old
-    /// main-chain blocks that left the chain (their transfers can return to
-    /// the mempool).
+    /// The active chain switched to the block's branch. `undone` are the old
+    /// active-chain blocks that left the chain (their transfers and votes
+    /// can return to the pools).
     Reorganized { undone: Vec<Block>, depth: u64 },
-    /// Stored on a side branch with less work than the main chain.
+    /// Stored on a side branch that fork choice does not prefer.
     SideBranch,
 }
 
@@ -89,21 +114,61 @@ struct Entry {
     cumulative_work: u128,
     /// Total coins issued up to and including this block (allocations included).
     generated: u64,
+    /// RandomX hash, computed once when the block was validated.
+    pow_hash: [u8; 32],
+    /// Finality as seen by this block's branch, after this block.
+    finality: Arc<FinalityState>,
     invalid: bool,
 }
 
-/// Previous values of every account a main-chain block changed.
+/// A block that passed every check that does not need the active chain
+/// switched to it. Produced by `Ledger::prepare`, consumed by `Ledger::commit`.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    id: BlockId,
+    entry: Entry,
+    /// Links this block justified (source, target) and finalized (source, target).
+    justified: Vec<(Checkpoint, Checkpoint)>,
+    finalized: Option<(Checkpoint, Checkpoint)>,
+}
+
+impl Prepared {
+    pub fn id(&self) -> BlockId {
+        self.id
+    }
+
+    pub fn block(&self) -> &Block {
+        &self.entry.block
+    }
+}
+
+/// Previous values of every account an active-chain block changed.
 type Undo = Vec<(Address, Option<Account>)>;
 
 #[derive(Debug, Clone)]
 pub struct Ledger {
     genesis: Genesis,
     genesis_id: BlockId,
+    validators: ValidatorSet,
+    genesis_finality: Arc<FinalityState>,
     entries: HashMap<BlockId, Entry>,
-    /// Main chain block ids; index i holds height i + 1.
+    /// Active chain block ids; index i holds height i + 1.
     main: Vec<BlockId>,
     accounts: BTreeMap<Address, Account>,
     undo: HashMap<BlockId, Undo>,
+    /// Highest finalized checkpoint this node knows. Never lowered.
+    boundary: Checkpoint,
+    /// Certificate for `boundary` received from a peer, kept while stored
+    /// blocks alone cannot prove it.
+    external_cert: Option<Arc<FinalityCertificate>>,
+    /// Every counted vote, by link, from any stored block (for certificates).
+    link_votes: HashMap<(Checkpoint, Checkpoint), BTreeMap<Address, SignedVote>>,
+    /// The source of the first link that justified each checkpoint.
+    justifier: HashMap<Checkpoint, Checkpoint>,
+    /// The successor link that finalized each checkpoint.
+    finalizer: HashMap<Checkpoint, Checkpoint>,
+    /// Set after a finality conflict; every later block is refused.
+    halted: Option<String>,
 }
 
 /// Timestamp and cumulative work at a chain point, for difficulty and time rules.
@@ -111,6 +176,11 @@ pub struct Ledger {
 struct Point {
     timestamp: u64,
     cumulative_work: u128,
+}
+
+/// Fork-choice rank: highest justified checkpoint, then most work.
+fn rank(e: Option<&Entry>, genesis: &FinalityState) -> (u64, u128) {
+    e.map_or((genesis.justified.height, 0), |e| (e.finality.justified.height, e.cumulative_work))
 }
 
 impl Ledger {
@@ -131,22 +201,48 @@ impl Ledger {
         if genesis.pow.target_block_secs == 0 || genesis.pow.initial_difficulty == 0 {
             return Err(LedgerError::BadPowParams);
         }
+        if genesis.finality.checkpoint_interval == 0 {
+            return Err(LedgerError::BadFinalityParams);
+        }
         let mut seen = BTreeSet::new();
         for a in &genesis.allocations {
             if !seen.insert(a.address) {
                 return Err(LedgerError::DuplicateAllocation(a.address.to_hex()));
             }
+            if a.voting > a.amount {
+                return Err(LedgerError::BadVotingStake);
+            }
         }
         if !within_cap(genesis.allocations.iter().map(|a| a.amount)) {
             return Err(LedgerError::SupplyCapExceeded);
         }
+        let validators = ValidatorSet::from_genesis(&genesis);
+        if validators.len() > MAX_VALIDATORS {
+            return Err(LedgerError::TooManyValidators);
+        }
         let accounts = genesis
             .allocations
             .iter()
-            .map(|a| (a.address, Account { balance: a.amount, next_nonce: 0 }))
+            .map(|a| (a.address, Account { balance: a.spendable(), next_nonce: 0, locked: a.voting }))
             .collect();
         let genesis_id = genesis.id();
-        Ok(Ledger { genesis, genesis_id, entries: HashMap::new(), main: Vec::new(), accounts, undo: HashMap::new() })
+        let genesis_finality = Arc::new(FinalityState::genesis(genesis_id));
+        Ok(Ledger {
+            genesis,
+            genesis_id,
+            validators,
+            boundary: genesis_finality.finalized,
+            genesis_finality,
+            entries: HashMap::new(),
+            main: Vec::new(),
+            accounts,
+            undo: HashMap::new(),
+            external_cert: None,
+            link_votes: HashMap::new(),
+            justifier: HashMap::new(),
+            finalizer: HashMap::new(),
+            halted: None,
+        })
     }
 
     pub fn genesis(&self) -> &Genesis {
@@ -161,7 +257,11 @@ impl Ledger {
         &self.genesis.chain_id
     }
 
-    /// Height of the main-chain tip (0 at genesis).
+    pub fn validators(&self) -> &ValidatorSet {
+        &self.validators
+    }
+
+    /// Height of the active-chain tip (0 at genesis).
     pub fn height(&self) -> u64 {
         self.main.len() as u64
     }
@@ -174,12 +274,12 @@ impl Ledger {
         self.tip_id().to_vec()
     }
 
-    /// Total difficulty of the main chain: the quantity fork choice maximizes.
+    /// Total difficulty of the active chain.
     pub fn cumulative_work(&self) -> u128 {
         self.main.last().map_or(0, |id| self.entries[id].cumulative_work)
     }
 
-    /// Coins issued so far on the main chain, including immature rewards.
+    /// Coins issued so far on the active chain, including immature rewards.
     pub fn generated(&self) -> u64 {
         self.generated_at(&self.tip_id())
     }
@@ -188,18 +288,23 @@ impl Ledger {
         self.entries.get(id).map_or_else(|| self.genesis.allocated(), |e| e.generated)
     }
 
-    /// Main-chain blocks in order.
+    /// Active-chain blocks in order.
     pub fn blocks(&self) -> Vec<&Block> {
         self.main.iter().map(|id| &self.entries[id].block).collect()
     }
 
-    /// Main-chain block at `height` (1-based).
+    /// Active-chain block at `height` (1-based).
     pub fn block_at(&self, height: u64) -> Option<&Block> {
         let i = usize::try_from(height.checked_sub(1)?).ok()?;
         self.main.get(i).map(|id| &self.entries[id].block)
     }
 
-    /// Height of `id` if it is on the main chain (genesis is 0).
+    /// A stored block by id (any branch).
+    pub fn block(&self, id: &BlockId) -> Option<&Block> {
+        self.entries.get(id).map(|e| &e.block)
+    }
+
+    /// Height of `id` if it is on the active chain (genesis is 0).
     pub fn main_height_of(&self, id: &BlockId) -> Option<u64> {
         if *id == self.genesis_id {
             return Some(0);
@@ -234,9 +339,20 @@ impl Ledger {
         self.account(addr).next_nonce
     }
 
-    /// Spendable coins: the sum of all balances.
+    /// Coins held in balances and locked voting stake (immature rewards excluded).
     pub fn total_supply(&self) -> u64 {
-        ql_core::supply::total_supply(self.accounts.values().map(|a| a.balance)).unwrap_or(u64::MAX)
+        ql_core::supply::total_supply(self.accounts.values().flat_map(|a| [a.balance, a.locked])).unwrap_or(u64::MAX)
+    }
+
+    /// Miner's share of the stake slashed by `block`'s evidence.
+    fn slash_payout(&self, block: &Block) -> u64 {
+        block.evidence.iter().map(|ev| slash_reward(self.validators.weight(&ev.validator()))).sum()
+    }
+
+    /// Everything a block pays its miner at maturity: the block reward plus
+    /// its share of any stake the block slashed.
+    fn miner_payout(&self, block: &Block) -> u64 {
+        block.header.reward.saturating_add(self.slash_payout(block))
     }
 
     /// Rewards mined but not yet credited, per miner address.
@@ -244,8 +360,8 @@ impl Ledger {
         let mut out = BTreeMap::new();
         let first = self.height().saturating_sub(COINBASE_MATURITY) + 1;
         for h in first..=self.height() {
-            let header = &self.block_at(h).expect("height on main chain").header;
-            *out.entry(header.miner).or_default() += header.reward;
+            let block = self.block_at(h).expect("height on active chain");
+            *out.entry(block.header.miner).or_default() += self.miner_payout(block);
         }
         out
     }
@@ -259,7 +375,7 @@ impl Ledger {
             match self.entries.get(&cur) {
                 Some(e) => {
                     out.push(Point { timestamp: e.block.header.timestamp, cumulative_work: e.cumulative_work });
-                    cur = e.block.header.prev_id.as_slice().try_into().expect("ids are 64 bytes");
+                    cur = prev_of(&e.block);
                 }
                 None => {
                     out.push(Point { timestamp: self.genesis.timestamp, cumulative_work: 0 });
@@ -269,6 +385,47 @@ impl Ledger {
         }
         out.reverse();
         out
+    }
+
+    /// Id of the block at `height` on the branch ending at `id` (genesis for 0).
+    fn ancestor_at(&self, id: &BlockId, height: u64) -> BlockId {
+        let mut cur = *id;
+        loop {
+            let Some(e) = self.entries.get(&cur) else { return self.genesis_id };
+            if e.block.height() <= height {
+                return cur;
+            }
+            if self.main_height_of(&cur).is_some() {
+                return self.block_at(height).map_or(self.genesis_id, Block::id);
+            }
+            cur = prev_of(&e.block);
+        }
+    }
+
+    fn height_of(&self, id: &BlockId) -> u64 {
+        self.entries.get(id).map_or(0, |e| e.block.height())
+    }
+
+    /// True if the block `id` has `c` in its ancestry (or is `c`).
+    fn descends_from(&self, id: &BlockId, c: &Checkpoint) -> bool {
+        self.height_of(id) >= c.height && self.ancestor_at(id, c.height) == c.id
+    }
+
+    /// Height and id of the block whose id keys RandomX for a child of
+    /// `parent`, found on `parent`'s own branch.
+    pub fn seed_block_after(&self, parent: &BlockId) -> (u64, BlockId) {
+        let height = seed_height(self.height_of(parent) + 1);
+        (height, self.ancestor_at(parent, height))
+    }
+
+    /// RandomX key for a child of `parent`.
+    pub fn seed_after(&self, parent: &BlockId) -> Seed {
+        seed_key(&self.seed_block_after(parent).1)
+    }
+
+    /// RandomX hash of a stored block, as computed when it was validated.
+    pub fn pow_hash_of(&self, id: &BlockId) -> Option<[u8; 32]> {
+        self.entries.get(id).map(|e| e.pow_hash)
     }
 
     /// Difficulty a child of `parent` must have.
@@ -285,9 +442,218 @@ impl Ledger {
         median(&ts)
     }
 
-    /// Unmined header for the next main-chain block (nonce 0). Transfers are
-    /// checked against current state so the template is valid.
-    pub fn template(&self, miner: Address, transfers: &[SignedTransfer], now: u64) -> Result<BlockHeader, LedgerError> {
+    // ---- finality ----
+
+    /// Finality as seen by the branch ending at `id`.
+    pub fn finality_at(&self, id: &BlockId) -> &FinalityState {
+        self.entries.get(id).map_or(&self.genesis_finality, |e| &e.finality)
+    }
+
+    /// Finality as seen by the active chain.
+    pub fn finality(&self) -> &FinalityState {
+        self.finality_at(&self.tip_id())
+    }
+
+    /// The node's finalized boundary: the highest finalized checkpoint it
+    /// knows, from its own blocks or a verified certificate. Never lowered.
+    pub fn boundary(&self) -> Checkpoint {
+        self.boundary
+    }
+
+    /// Why the ledger stopped, after a finality conflict.
+    pub fn halted(&self) -> Option<&str> {
+        self.halted.as_deref()
+    }
+
+    /// True if the active-chain block at `height` is final: at or below the
+    /// boundary, with the active chain containing the boundary.
+    pub fn is_final(&self, height: u64) -> bool {
+        height <= self.boundary.height && self.descends_from(&self.tip_id(), &self.boundary)
+    }
+
+    /// Id at `height` on the boundary's ancestry, from stored blocks or the certificate.
+    fn boundary_ancestor(&self, height: u64) -> Option<BlockId> {
+        if self.contains(&self.boundary.id) {
+            return Some(self.ancestor_at(&self.boundary.id, height));
+        }
+        self.external_cert.as_ref().and_then(|c| c.id_at(self.genesis_id, height))
+    }
+
+    /// Branch-dependent vote checks for a vote carried by a child of
+    /// `parent`, against `state` (that branch's finality so far): both
+    /// checkpoints on the branch, then `FinalityState::check_vote`.
+    pub fn check_vote_on(&self, parent: &BlockId, state: &FinalityState, sv: &SignedVote) -> Result<u64, FinalityError> {
+        let v = &sv.vote;
+        let parent_height = self.height_of(parent);
+        let on_branch = |c: &Checkpoint| c.height <= parent_height && self.ancestor_at(parent, c.height) == c.id;
+        if !on_branch(&v.target) || !on_branch(&v.source) {
+            return Err(FinalityError::NotOnBranch);
+        }
+        state.check_vote(v, &self.validators)
+    }
+
+    /// Full check of a vote for inclusion in the next block on the active
+    /// chain: signature, then branch and state checks. Returns its weight.
+    pub fn check_vote(&self, sv: &SignedVote) -> Result<u64, FinalityError> {
+        sv.verify(&self.genesis, &self.genesis_id)?;
+        self.check_vote_on(&self.tip_id(), self.finality(), sv)
+    }
+
+    /// Full check of evidence for inclusion on the active chain.
+    pub fn check_evidence(&self, ev: &SlashEvidence) -> Result<(), FinalityError> {
+        ev.verify(&self.genesis, &self.genesis_id)?;
+        self.check_evidence_against(self.finality(), ev)
+    }
+
+    fn check_evidence_against(&self, state: &FinalityState, ev: &SlashEvidence) -> Result<(), FinalityError> {
+        if self.validators.weight(&ev.validator()) == 0 {
+            return Err(FinalityError::NotValidator);
+        }
+        if state.is_slashed(&ev.validator()) {
+            return Err(FinalityError::AlreadySlashed);
+        }
+        Ok(())
+    }
+
+    /// Votes counted for `source` -> `target` from any stored block.
+    pub fn link_votes(&self, source: &Checkpoint, target: &Checkpoint) -> Vec<SignedVote> {
+        self.link_votes.get(&(*source, *target)).map(|m| m.values().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Every vote by `validator` found in stored blocks (any branch).
+    pub fn votes_by(&self, validator: &Address) -> Vec<SignedVote> {
+        self.link_votes.values().filter_map(|m| m.get(validator)).cloned().collect()
+    }
+
+    /// A certificate proving the boundary, for peers that lack the blocks.
+    pub fn certificate(&self) -> FinalityCertificate {
+        if let Some(c) = &self.external_cert {
+            return (**c).clone();
+        }
+        let b = self.boundary;
+        let Some(&next) = self.finalizer.get(&b) else {
+            return FinalityCertificate { links: Vec::new(), headers: Vec::new() };
+        };
+        let mut links = vec![CertLink { source: b, target: next, votes: self.link_votes(&b, &next) }];
+        let mut cur = b;
+        while cur.height > 0 {
+            let Some(&source) = self.justifier.get(&cur) else { break };
+            links.push(CertLink { source, target: cur, votes: self.link_votes(&source, &cur) });
+            cur = source;
+        }
+        links.reverse();
+        let mut headers = Vec::with_capacity(next.height as usize);
+        let mut id = next.id;
+        while let Some(e) = self.entries.get(&id) {
+            headers.push(e.block.header.clone());
+            id = prev_of(&e.block);
+        }
+        headers.reverse();
+        FinalityCertificate { links, headers }
+    }
+
+    /// The peer certificate currently backing the boundary, if any.
+    pub fn external_certificate(&self) -> Option<&FinalityCertificate> {
+        self.external_cert.as_deref()
+    }
+
+    fn halt(&mut self, msg: String) -> LedgerError {
+        self.halted = Some(msg.clone());
+        LedgerError::FinalityConflict(msg)
+    }
+
+    /// Verify a peer's certificate and raise the boundary to the checkpoint
+    /// it finalizes, if higher. A certificate that conflicts with the
+    /// boundary halts the ledger. Returns true if the boundary rose.
+    pub fn apply_certificate(&mut self, cert: FinalityCertificate) -> Result<bool, LedgerError> {
+        if let Some(h) = &self.halted {
+            return Err(LedgerError::Halted(h.clone()));
+        }
+        let f = cert.verify(&self.genesis, self.genesis_id, &self.validators)?;
+        if f.height <= self.boundary.height {
+            if self.boundary_ancestor(f.height) != Some(f.id) {
+                return Err(self.halt(format!("certificate finalizes #{} off our finalized chain", f.height)));
+            }
+            return Ok(false);
+        }
+        if cert.id_at(self.genesis_id, self.boundary.height) != Some(self.boundary.id) {
+            return Err(self.halt(format!("certificate for #{} does not contain our finalized #{}", f.height, self.boundary.height)));
+        }
+        self.boundary = f;
+        self.external_cert = Some(Arc::new(cert));
+        self.adopt_boundary_branch();
+        Ok(true)
+    }
+
+    /// Raise the boundary to the active chain's finalized checkpoint.
+    fn raise_boundary_from_chain(&mut self) -> Result<(), LedgerError> {
+        let f = self.finality().finalized;
+        if f.height <= self.boundary.height {
+            return Ok(());
+        }
+        if !self.descends_from(&f.id, &self.boundary) {
+            return Err(self.halt(format!("chain finalized #{} off our finalized #{}", f.height, self.boundary.height)));
+        }
+        self.boundary = f;
+        self.external_cert = None;
+        Ok(())
+    }
+
+    /// If the active chain does not contain the boundary, switch to the best
+    /// stored valid branch that does.
+    fn adopt_boundary_branch(&mut self) {
+        if self.descends_from(&self.tip_id(), &self.boundary) {
+            return;
+        }
+        let best = self
+            .entries
+            .iter()
+            .filter(|(id, e)| !e.invalid && self.descends_from(id, &self.boundary))
+            .max_by_key(|(_, e)| (e.finality.justified.height, e.cumulative_work))
+            .map(|(id, _)| *id);
+        if let Some(id) = best {
+            let _ = self.reorganize_to(id);
+        }
+    }
+
+    // ---- building blocks ----
+
+    /// Unmined header for a child of `parent` (nonce 0) committing to the given body.
+    pub fn header_for(
+        &self,
+        parent: &BlockId,
+        miner: Address,
+        timestamp: u64,
+        transfers: &[SignedTransfer],
+        votes: &[SignedVote],
+        evidence: &[SlashEvidence],
+    ) -> BlockHeader {
+        BlockHeader {
+            version: HEADER_VERSION,
+            height: self.height_of(parent) + 1,
+            prev_id: parent.to_vec(),
+            timestamp,
+            difficulty: self.difficulty_after(parent),
+            miner,
+            reward: block_reward(self.generated_at(parent), self.genesis.pow.target_block_secs),
+            transfers_root: transfers_root(transfers),
+            votes_root: votes_root(votes),
+            evidence_root: evidence_root(evidence),
+            nonce: 0,
+        }
+    }
+
+    /// Unmined header for the next active-chain block. Transfers are checked
+    /// against current state so the template is valid; votes and evidence
+    /// should come from `VotePool::select`.
+    pub fn template(
+        &self,
+        miner: Address,
+        transfers: &[SignedTransfer],
+        votes: &[SignedVote],
+        evidence: &[SlashEvidence],
+        now: u64,
+    ) -> Result<BlockHeader, LedgerError> {
         if transfers.len() > MAX_BLOCK_TRANSFERS {
             return Err(LedgerError::TooManyTransfers);
         }
@@ -296,17 +662,8 @@ impl Ledger {
             apply_transfer_rules(&self.genesis, &mut overlay, &|a| self.account(a), st, SignatureCheck::AlreadyVerified)?;
         }
         let tip = self.tip_id();
-        Ok(BlockHeader {
-            version: HEADER_VERSION,
-            height: self.height() + 1,
-            prev_id: tip.to_vec(),
-            timestamp: now.max(self.median_time_after(&tip) + 1),
-            difficulty: self.difficulty_after(&tip),
-            miner,
-            reward: block_reward(self.generated(), self.genesis.pow.target_block_secs),
-            transfers_root: transfers_root(transfers),
-            nonce: 0,
-        })
+        let timestamp = now.max(self.median_time_after(&tip) + 1);
+        Ok(self.header_for(&tip, miner, timestamp, transfers, votes, evidence))
     }
 
     /// Check a single transfer would be accepted on top of the current tip.
@@ -315,16 +672,28 @@ impl Ledger {
         apply_transfer_rules(&self.genesis, &mut overlay, &|a| self.account(a), st, SignatureCheck::Verify)
     }
 
-    /// Validate and store a block, then switch the main chain to it if its
-    /// branch now has the most work. `now` (unix seconds) enables the
-    /// future-timestamp rule; pass `None` when replaying stored blocks.
+    // ---- adding blocks ----
+
+    /// Validate and add a block in one step (`prepare` then `commit`). `now`
+    /// (unix seconds) enables the future-timestamp rule; pass `None` when
+    /// replaying stored blocks.
     pub fn add_block(&mut self, block: Block, now: Option<u64>) -> Result<AddOutcome, LedgerError> {
+        let p = self.prepare(block, now)?;
+        self.commit(p)
+    }
+
+    /// Every check that can run without switching the active chain:
+    /// boundary, header, proof of work, signatures, finality of the block's
+    /// branch, and (when the block extends the tip) account rules. Changes nothing.
+    pub fn prepare(&self, block: Block, now: Option<u64>) -> Result<Prepared, LedgerError> {
+        if let Some(h) = &self.halted {
+            return Err(LedgerError::Halted(h.clone()));
+        }
         let id = block.id();
         if self.contains(&id) {
             return Err(LedgerError::DuplicateBlock);
         }
-        let parent: BlockId =
-            block.header.prev_id.as_slice().try_into().map_err(|_| LedgerError::UnknownParent)?;
+        let parent = prev_of(&block);
         let (parent_height, parent_work) = if parent == self.genesis_id {
             (0, 0)
         } else {
@@ -334,28 +703,107 @@ impl Ledger {
             }
             (p.block.height(), p.cumulative_work)
         };
-        self.check_header(&block, &parent, parent_height, now)?;
+        self.check_boundary(&id, &parent, parent_height + 1)?;
+        let pow_hash = self.check_header(&block, &parent, parent_height, now)?;
         for st in &block.transfers {
+            if st.transfer.kind != TxKind::Transfer {
+                return Err(LedgerError::StakingDisabled);
+            }
             st.verify()?;
         }
 
+        let mut finality = self.finality_at(&parent).clone();
+        for ev in &block.evidence {
+            ev.verify(&self.genesis, &self.genesis_id)?;
+            self.check_evidence_against(&finality, ev)?;
+            finality.slash(ev.validator())?;
+        }
+        let mut justified = Vec::new();
+        let mut finalized = None;
+        let interval = self.genesis.finality.checkpoint_interval;
+        for sv in &block.votes {
+            sv.verify(&self.genesis, &self.genesis_id)?;
+            let weight = self.check_vote_on(&parent, &finality, sv)?;
+            let progress = finality.count(&sv.vote, weight, &self.validators, interval);
+            if progress.newly_justified.is_some() {
+                justified.push((sv.vote.source, sv.vote.target));
+            }
+            if progress.newly_finalized.is_some() {
+                finalized = Some((sv.vote.source, sv.vote.target));
+            }
+        }
+
+        if parent == self.tip_id() {
+            self.state_overlay(&block)?;
+        }
         let entry = Entry {
             cumulative_work: parent_work + block.header.difficulty as u128,
             generated: self.generated_at(&parent).saturating_add(block.header.reward),
+            pow_hash,
+            finality: Arc::new(finality),
             block,
             invalid: false,
         };
-        let work = entry.cumulative_work;
-        self.entries.insert(id, entry);
-        if work > self.cumulative_work() {
-            self.reorganize_to(id)
-        } else {
-            Ok(AddOutcome::SideBranch)
-        }
+        Ok(Prepared { id, entry, justified, finalized })
     }
 
-    /// Context checks that need only the parent, not account state.
-    fn check_header(&self, block: &Block, parent: &BlockId, parent_height: u64, now: Option<u64>) -> Result<(), LedgerError> {
+    /// Store a prepared block, then run fork choice and raise the boundary.
+    /// A state failure while switching branches marks the branch invalid,
+    /// restores the previous chain and is returned; the block stays stored
+    /// (as invalid), so replaying the same records reaches the same result.
+    pub fn commit(&mut self, p: Prepared) -> Result<AddOutcome, LedgerError> {
+        if self.contains(&p.id) {
+            return Err(LedgerError::DuplicateBlock);
+        }
+        if !self.contains(&prev_of(&p.entry.block)) {
+            return Err(LedgerError::UnknownParent);
+        }
+        for sv in &p.entry.block.votes {
+            self.link_votes.entry((sv.vote.source, sv.vote.target)).or_default().insert(sv.vote.validator, sv.clone());
+        }
+        for (source, target) in &p.justified {
+            self.justifier.entry(*target).or_insert(*source);
+        }
+        if let Some((source, target)) = p.finalized {
+            self.finalizer.entry(source).or_insert(target);
+        }
+        let id = p.id;
+        self.entries.insert(id, p.entry);
+
+        let tip = self.tip_id();
+        let candidate_ok = self.descends_from(&id, &self.boundary);
+        let tip_ok = self.descends_from(&tip, &self.boundary);
+        let better = rank(self.entries.get(&id), &self.genesis_finality)
+            > rank(self.entries.get(&tip), &self.genesis_finality);
+        if !((candidate_ok && !tip_ok) || (candidate_ok == tip_ok && better)) {
+            return Ok(AddOutcome::SideBranch);
+        }
+        let outcome = self.reorganize_to(id)?;
+        self.raise_boundary_from_chain()?;
+        Ok(outcome)
+    }
+
+    /// The block's branch must contain the boundary: blocks above it descend
+    /// from it, blocks at or below it lie on its ancestry.
+    fn check_boundary(&self, id: &BlockId, parent: &BlockId, height: u64) -> Result<(), LedgerError> {
+        let b = self.boundary;
+        let ok = if height > b.height {
+            self.ancestor_at(parent, b.height) == b.id
+        } else {
+            self.boundary_ancestor(height) == Some(*id)
+        };
+        if ok { Ok(()) } else { Err(LedgerError::ConflictsWithFinalized) }
+    }
+
+    /// Context checks that need only the parent, not account state. Returns
+    /// the block's RandomX hash.
+    fn check_header(
+        &self,
+        block: &Block,
+        parent: &BlockId,
+        parent_height: u64,
+        now: Option<u64>,
+    ) -> Result<[u8; 32], LedgerError> {
         let h = &block.header;
         if h.version != HEADER_VERSION {
             return Err(LedgerError::BadVersion(h.version));
@@ -382,16 +830,49 @@ impl Ledger {
         if block.transfers.len() > MAX_BLOCK_TRANSFERS {
             return Err(LedgerError::TooManyTransfers);
         }
-        if !block.transfers_root_is_valid() {
-            return Err(LedgerError::BadTransfersRoot);
+        if block.votes.len() > MAX_BLOCK_VOTES {
+            return Err(LedgerError::TooManyVotes);
         }
-        if !h.meets_difficulty() {
+        if block.evidence.len() > MAX_BLOCK_EVIDENCE {
+            return Err(LedgerError::TooManyEvidence);
+        }
+        if !block.body_matches_header() {
+            return Err(LedgerError::BadBodyRoot);
+        }
+        // Last: RandomX in light mode is by far the most expensive check.
+        let pow_hash = h.pow_hash(&self.seed_after(parent));
+        if !meets_difficulty(&pow_hash, h.difficulty) {
             return Err(LedgerError::InsufficientWork);
         }
-        Ok(())
+        Ok(pow_hash)
     }
 
-    /// Branch from the main chain to `tip`: (fork height, block ids above it in order).
+    /// Account changes from applying `block` on top of the current tip, in
+    /// order: slashing evidence, the matured miner payout, then transfers.
+    fn state_overlay(&self, block: &Block) -> Result<BTreeMap<Address, Account>, LedgerError> {
+        let mut overlay: BTreeMap<Address, Account> = BTreeMap::new();
+        let base = |a: &Address| self.accounts.get(a).copied().unwrap_or_default();
+        for ev in &block.evidence {
+            let v = ev.validator();
+            let acct = overlay.get(&v).copied().unwrap_or_else(|| base(&v));
+            // The miner's share is paid at maturity; the rest is burned.
+            overlay.insert(v, Account { locked: 0, ..acct });
+        }
+        let height = block.height();
+        if height > COINBASE_MATURITY {
+            let matured = self.block_at(height - COINBASE_MATURITY).expect("ancestor on active chain");
+            let miner = matured.header.miner;
+            let acct = overlay.get(&miner).copied().unwrap_or_else(|| base(&miner));
+            let balance = credit(acct.balance, self.miner_payout(matured)).ok_or(LedgerError::BalanceOverflow)?;
+            overlay.insert(miner, Account { balance, ..acct });
+        }
+        for st in &block.transfers {
+            apply_transfer_rules(&self.genesis, &mut overlay, &base, st, SignatureCheck::AlreadyVerified)?;
+        }
+        Ok(overlay)
+    }
+
+    /// Branch from the active chain to `tip`: (fork height, block ids above it in order).
     fn branch_to(&self, tip: BlockId) -> (u64, Vec<BlockId>) {
         let mut branch = Vec::new();
         let mut cur = tip;
@@ -401,13 +882,13 @@ impl Ledger {
                 return (h, branch);
             }
             branch.push(cur);
-            cur = self.entries[&cur].block.header.prev_id.as_slice().try_into().expect("ids are 64 bytes");
+            cur = prev_of(&self.entries[&cur].block);
         }
     }
 
-    /// Make `tip` the main-chain tip. If a block on its branch fails state
+    /// Make `tip` the active-chain tip. If a block on its branch fails state
     /// validation, mark it (and the rest of the branch) invalid and restore
-    /// the previous main chain.
+    /// the previous active chain.
     fn reorganize_to(&mut self, tip: BlockId) -> Result<AddOutcome, LedgerError> {
         let (fork, branch) = self.branch_to(tip);
         let old_height = self.height();
@@ -428,7 +909,7 @@ impl Ledger {
                     self.undo_tip();
                 }
                 for b in &undone {
-                    self.apply(b.id()).expect("previous main chain re-applies");
+                    self.apply(b.id()).expect("previous active chain re-applies");
                 }
                 return Err(e);
             }
@@ -441,23 +922,9 @@ impl Ledger {
         }
     }
 
-    /// Apply a stored block on top of the main chain, recording undo data.
+    /// Apply a stored block on top of the active chain, recording undo data.
     fn apply(&mut self, id: BlockId) -> Result<(), LedgerError> {
-        let block = &self.entries[&id].block;
-        let height = block.height();
-        let mut overlay = BTreeMap::new();
-        let base = |a: &Address| self.accounts.get(a).copied().unwrap_or_default();
-        for st in &block.transfers {
-            apply_transfer_rules(&self.genesis, &mut overlay, &base, st, SignatureCheck::AlreadyVerified)?;
-        }
-        // The reward of the block COINBASE_MATURITY below becomes spendable now.
-        if height > COINBASE_MATURITY {
-            let matured = &self.block_at(height - COINBASE_MATURITY).expect("ancestor on main chain").header;
-            let acct = overlay.get(&matured.miner).copied().unwrap_or_else(|| base(&matured.miner));
-            let balance = credit(acct.balance, matured.reward).ok_or(LedgerError::BalanceOverflow)?;
-            overlay.insert(matured.miner, Account { balance, ..acct });
-        }
-
+        let overlay = self.state_overlay(&self.entries[&id].block)?;
         let undo: Undo = overlay.keys().map(|a| (*a, self.accounts.get(a).copied())).collect();
         self.accounts.extend(overlay);
         self.undo.insert(id, undo);
@@ -465,10 +932,10 @@ impl Ledger {
         Ok(())
     }
 
-    /// Remove the main-chain tip, restoring the accounts it changed.
+    /// Remove the active-chain tip, restoring the accounts it changed.
     fn undo_tip(&mut self) -> Block {
         let id = self.main.pop().expect("undo above genesis");
-        for (addr, prev) in self.undo.remove(&id).expect("main-chain block has undo data") {
+        for (addr, prev) in self.undo.remove(&id).expect("active-chain block has undo data") {
             match prev {
                 Some(a) => self.accounts.insert(addr, a),
                 None => self.accounts.remove(&addr),
@@ -477,21 +944,21 @@ impl Ledger {
         self.entries[&id].block.clone()
     }
 
-    /// Main-chain blocks after the first locator id found on our main chain,
-    /// at most `limit`. Locators are tip-first; genesis is always implied.
+    /// Active-chain blocks after the first locator id found on our active
+    /// chain, at most `limit`. Locators are tip-first; genesis is always implied.
     pub fn blocks_after_locator(&self, locator: &[BlockId], limit: usize) -> Vec<Block> {
         let start = locator.iter().find_map(|id| self.main_height_of(id)).unwrap_or(0);
         (start + 1..=self.height()).take(limit).filter_map(|h| self.block_at(h).cloned()).collect()
     }
 
-    /// Block locator for sync: recent main-chain ids densely, then
+    /// Block locator for sync: recent active-chain ids densely, then
     /// exponentially sparser back to genesis (Bitcoin's scheme).
     pub fn locator(&self) -> Vec<BlockId> {
         let mut out = Vec::new();
         let mut step = 1u64;
         let mut h = self.height();
         while h > 0 {
-            out.push(self.block_at(h).expect("main height").id());
+            out.push(self.block_at(h).expect("active height").id());
             if out.len() >= 10 {
                 step *= 2;
             }
@@ -502,16 +969,22 @@ impl Ledger {
     }
 }
 
-/// Mine the next main-chain block over `transfers`, searching nonces until
+/// A block's parent id.
+fn prev_of(b: &Block) -> BlockId {
+    b.header.prev_id.as_slice().try_into().expect("ids are 64 bytes")
+}
+
+/// Mine the next active-chain block over `transfers`, searching nonces until
 /// one meets the difficulty. For tests, demos and single-node use; a real
 /// miner uses `block::mine` in bounded rounds so it can restart on new tips.
 pub fn mine_next(ledger: &Ledger, transfers: Vec<SignedTransfer>, miner: Address, now: u64) -> Result<Block, LedgerError> {
-    let mut header = ledger.template(miner, &transfers, now)?;
+    let mut header = ledger.template(miner, &transfers, &[], &[], now)?;
+    let seed = ledger.seed_after(&ledger.tip_id());
     let mut start = 0u64;
     loop {
-        if let Some(nonce) = crate::block::mine(&header, start, 1 << 20) {
+        if let Some(nonce) = crate::block::mine(&header, &seed, start, 1 << 20) {
             header.nonce = nonce;
-            return Ok(Block { header, transfers });
+            return Ok(Block::new(header, transfers));
         }
         start = start.wrapping_add(1 << 20);
     }
@@ -521,6 +994,7 @@ pub fn mine_next(ledger: &Ledger, transfers: Vec<SignedTransfer>, miner: Address
 pub(crate) mod test_util {
     use super::*;
     use crate::block::{Allocation, PowParams};
+    use crate::finality::FinalityParams;
     use ql_core::{Keypair, Scheme, Transfer};
 
     pub const CHAIN: &str = "ql-test";
@@ -534,19 +1008,21 @@ pub(crate) mod test_util {
         Address::of(&kp(byte))
     }
 
-    /// Low difficulty so tests mine instantly.
+    /// Low difficulty so tests mine quickly: RandomX in light mode manages
+    /// only tens of hashes per second per thread.
     pub fn genesis(allocs: &[(u8, u64)]) -> Genesis {
         Genesis {
             chain_id: CHAIN.into(),
             allowed_schemes: vec![Scheme::MlDsa44],
-            pow: PowParams { target_block_secs: 60, initial_difficulty: 16 },
+            pow: PowParams { target_block_secs: 60, initial_difficulty: 2 },
+            finality: FinalityParams { checkpoint_interval: 2 },
             timestamp: T0,
-            allocations: allocs.iter().map(|(b, a)| Allocation { address: addr(*b), amount: *a }).collect(),
+            allocations: allocs.iter().map(|(b, a)| Allocation::new(addr(*b), *a)).collect(),
         }
     }
 
     pub fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-        let t = Transfer { chain_id: CHAIN.into(), sender: addr(from), recipient: addr(to), amount, nonce };
+        let t = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
         SignedTransfer::sign(t, &kp(from)).unwrap()
     }
 
@@ -560,23 +1036,64 @@ pub(crate) mod test_util {
 
     /// Mine a block on `parent` (any branch; `None` = genesis) without adding it.
     pub fn mine_child(l: &Ledger, parent: Option<&Block>, txs: Vec<SignedTransfer>, miner: u8, ts_offset: u64) -> Block {
-        let (pid, height, ts) = match parent {
-            Some(p) => (p.id(), p.height(), p.header.timestamp),
-            None => (l.genesis_id, 0, l.genesis.timestamp),
+        mine_body(l, parent, txs, vec![], vec![], miner, ts_offset)
+    }
+
+    /// Mine a block with votes and evidence on `parent` without adding it.
+    pub fn mine_body(
+        l: &Ledger,
+        parent: Option<&Block>,
+        transfers: Vec<SignedTransfer>,
+        votes: Vec<SignedVote>,
+        evidence: Vec<SlashEvidence>,
+        miner: u8,
+        ts_offset: u64,
+    ) -> Block {
+        let (pid, ts) = match parent {
+            Some(p) => (p.id(), p.header.timestamp),
+            None => (l.genesis_id, l.genesis.timestamp),
         };
-        let mut header = BlockHeader {
-            version: HEADER_VERSION,
-            height: height + 1,
-            prev_id: pid.to_vec(),
-            timestamp: ts + l.genesis.pow.target_block_secs + ts_offset,
-            difficulty: l.difficulty_after(&pid),
-            miner: addr(miner),
-            reward: block_reward(l.generated_at(&pid), l.genesis.pow.target_block_secs),
-            transfers_root: transfers_root(&txs),
-            nonce: 0,
-        };
-        header.nonce = crate::block::mine(&header, 0, u64::MAX).unwrap();
-        Block { header, transfers: txs }
+        let ts = ts + l.genesis.pow.target_block_secs + ts_offset;
+        let mut header = l.header_for(&pid, addr(miner), ts, &transfers, &votes, &evidence);
+        header.nonce = crate::block::mine(&header, &l.seed_after(&pid), 0, u64::MAX).unwrap();
+        Block { header, transfers, votes, evidence }
+    }
+
+    /// Genesis with validators: (key byte, amount, voting stake).
+    pub fn genesis_with_validators(allocs: &[(u8, u64, u64)]) -> Genesis {
+        let mut g = genesis(&[]);
+        g.allocations = allocs.iter().map(|&(b, amount, voting)| Allocation { address: addr(b), amount, voting }).collect();
+        g
+    }
+
+    /// Checkpoint at `height` on the branch ending at `tip`.
+    pub fn cp_on(l: &Ledger, tip: &BlockId, height: u64) -> Checkpoint {
+        Checkpoint::new(height, l.ancestor_at(tip, height))
+    }
+
+    /// Checkpoint at `height` on the active chain.
+    pub fn cp(l: &Ledger, height: u64) -> Checkpoint {
+        cp_on(l, &l.tip_id(), height)
+    }
+
+    pub fn vote(l: &Ledger, validator: u8, source: Checkpoint, target: Checkpoint) -> SignedVote {
+        let v = crate::finality::Vote { genesis_id: l.genesis_id(), validator: addr(validator), source, target };
+        SignedVote::sign(v, &kp(validator)).unwrap()
+    }
+
+    /// Mine a block with `votes` on the active tip and add it.
+    pub fn mine_votes(l: &mut Ledger, votes: Vec<SignedVote>, evidence: Vec<SlashEvidence>) -> Block {
+        let tip = l.block_at(l.height()).cloned();
+        let b = mine_body(l, tip.as_ref(), vec![], votes, evidence, 9, 0);
+        l.add_block(b.clone(), None).unwrap();
+        b
+    }
+
+    /// Mine empty blocks until the active chain reaches `height`.
+    pub fn mine_to(l: &mut Ledger, height: u64) {
+        while l.height() < height {
+            mine_on(l, vec![], 9);
+        }
     }
 }
 
@@ -624,12 +1141,10 @@ mod tests {
     #[test]
     fn header_rules_enforced() {
         let mut l = setup();
-        let g = Block {
-            header: l.template(addr(9), &[], T0 + 60).unwrap(),
-            transfers: vec![],
-        };
+        let g = Block::new(l.template(addr(9), &[], &[], &[], T0 + 60).unwrap(), vec![]);
+        let seed = l.seed_after(&l.genesis_id());
         let mined = |mut b: Block| {
-            b.header.nonce = crate::block::mine(&b.header, 0, u64::MAX).unwrap();
+            b.header.nonce = crate::block::mine(&b.header, &seed, 0, u64::MAX).unwrap();
             b
         };
         let good = mined(g.clone());
@@ -654,11 +1169,11 @@ mod tests {
         assert_eq!(l.add_block(mined(b), None), Err(LedgerError::UnknownParent));
         let mut b = good.clone();
         b.transfers.push(signed(1, 2, 1, 0));
-        assert_eq!(l.add_block(b, None), Err(LedgerError::BadTransfersRoot));
+        assert_eq!(l.add_block(b, None), Err(LedgerError::BadBodyRoot));
 
         // Find a nonce that fails the difficulty check.
         let mut weak = good.clone();
-        while weak.header.meets_difficulty() {
+        while weak.header.meets_difficulty(&seed) {
             weak.header.nonce += 1;
         }
         assert_eq!(l.add_block(weak, None), Err(LedgerError::InsufficientWork));
@@ -678,7 +1193,7 @@ mod tests {
             Err(LedgerError::InsufficientFunds { balance: 100, amount: 101 })
         );
         assert_eq!(l.check_transfer(&signed(1, 2, 1, 5)), Err(LedgerError::BadNonce { expected: 0, got: 5 }));
-        assert!(l.template(addr(9), &[signed(1, 2, 60, 0), signed(1, 2, 60, 1)], T0 + 60).is_err());
+        assert!(l.template(addr(9), &[signed(1, 2, 60, 0), signed(1, 2, 60, 1)], &[], &[], T0 + 60).is_err());
     }
 
     #[test]
@@ -742,7 +1257,7 @@ mod tests {
                     let mut c = mine_child(&l, Some(p), vec![], 9, 0);
                     c.header.timestamp = p.header.timestamp + 20;
                     c.header.difficulty = l.difficulty_after(&p.id());
-                    c.header.nonce = crate::block::mine(&c.header, 0, u64::MAX).unwrap();
+                    c.header.nonce = crate::block::mine(&c.header, &l.seed_after(&p.id()), 0, u64::MAX).unwrap();
                     l.add_block(c.clone(), None).unwrap();
                     c
                 }
@@ -782,10 +1297,432 @@ mod tests {
     }
 
     #[test]
+    fn early_blocks_are_keyed_by_genesis_and_hash_is_stored() {
+        let mut l = setup();
+        let g = l.genesis_id();
+        assert_eq!(l.seed_block_after(&g), (0, g));
+        let b = mine_on(&mut l, vec![], 9);
+        assert_eq!(l.seed_after(&b.id()), crate::pow::seed_key(&g));
+        let seed = l.seed_after(&g);
+        assert_eq!(l.pow_hash_of(&b.id()), Some(b.header.pow_hash(&seed)));
+        assert_eq!(l.pow_hash_of(&[1; 64]), None);
+    }
+
+    #[test]
+    fn proof_of_work_under_the_wrong_seed_is_rejected() {
+        let mut l = setup();
+        let right = l.seed_after(&l.genesis_id());
+        let wrong: Seed = [0xab; 32];
+        let mut b = Block::new(l.template(addr(9), &[], &[], &[], T0 + 60).unwrap(), vec![]);
+        // A nonce that is valid under the wrong key but not the right one.
+        while !b.header.meets_difficulty(&wrong) || b.header.meets_difficulty(&right) {
+            b.header.nonce += 1;
+        }
+        assert_eq!(l.add_block(b, None), Err(LedgerError::InsufficientWork));
+    }
+
+    #[test]
+    fn ancestors_follow_the_branch() {
+        let mut l = setup();
+        let main: Vec<Block> = (0..4).map(|_| mine_on(&mut l, vec![], 9)).collect();
+        let s3 = mine_child(&l, Some(&main[1]), vec![], 7, 1);
+        l.add_block(s3.clone(), None).unwrap();
+        let s4 = mine_child(&l, Some(&s3), vec![], 7, 1);
+        assert_eq!(l.add_block(s4.clone(), None), Ok(AddOutcome::SideBranch));
+        assert_eq!(l.ancestor_at(&s4.id(), 4), s4.id());
+        assert_eq!(l.ancestor_at(&s4.id(), 3), s3.id());
+        assert_eq!(l.ancestor_at(&s4.id(), 2), main[1].id(), "shared history comes from the main chain");
+        assert_eq!(l.ancestor_at(&s4.id(), 0), l.genesis_id());
+        assert_eq!(l.ancestor_at(&main[3].id(), 1), main[0].id());
+    }
+
+    #[test]
     fn rewards_follow_emission() {
         let mut l = setup();
         let b = mine_on(&mut l, vec![], 9);
         assert_eq!(b.header.reward, block_reward(100, 60));
         assert_eq!(l.generated(), 100 + b.header.reward);
+    }
+}
+
+#[cfg(test)]
+mod finality_tests {
+    use super::test_util::*;
+    use super::*;
+    use crate::block::Allocation;
+    use ql_core::{Transfer, TxKind};
+
+    /// One validator (key 1) with all the voting weight.
+    fn solo() -> Ledger {
+        Ledger::new(genesis_with_validators(&[(1, 100, 100), (2, 50, 0)])).unwrap()
+    }
+
+    /// Finalize checkpoint 2 with validator 1: genesis -> 2 (block 3), 2 -> 4 (block 5).
+    fn finalize_two(l: &mut Ledger) {
+        mine_to(l, 2);
+        let g = cp(l, 0);
+        let c2 = cp(l, 2);
+        let v = vote(l, 1, g, c2);
+        mine_votes(l, vec![v], vec![]);
+        mine_to(l, 4);
+        let c4 = cp(l, 4);
+        let v = vote(l, 1, c2, c4);
+        mine_votes(l, vec![v], vec![]);
+    }
+
+    #[test]
+    fn genesis_splits_voting_stake_from_spendable() {
+        let l = Ledger::new(genesis_with_validators(&[(1, 100, 30), (2, 10, 0)])).unwrap();
+        assert_eq!(l.account(&addr(1)), Account { balance: 70, next_nonce: 0, locked: 30 });
+        assert_eq!(l.validators().weight(&addr(1)), 30);
+        assert_eq!(l.validators().total(), 30);
+        assert_eq!(l.total_supply(), 110);
+        assert_eq!(l.genesis().allocated(), 110);
+
+        let bad = genesis_with_validators(&[(1, 10, 11)]);
+        assert_eq!(Ledger::new(bad).unwrap_err(), LedgerError::BadVotingStake);
+        let a = genesis_with_validators(&[(1, 100, 30)]);
+        let mut b = a.clone();
+        b.allocations[0].voting = 31;
+        assert_ne!(a.id(), b.id(), "genesis id commits to voting stake");
+        let mut c = a.clone();
+        c.finality.checkpoint_interval = 3;
+        assert_ne!(a.id(), c.id(), "and to the checkpoint interval");
+        let mut many = genesis(&[]);
+        many.allocations = (0..=crate::finality::MAX_VALIDATORS as u32)
+            .map(|i| {
+                let mut a = [0u8; 32];
+                a[..4].copy_from_slice(&i.to_be_bytes());
+                Allocation { address: Address(a), amount: 1, voting: 1 }
+            })
+            .collect();
+        assert_eq!(Ledger::new(many).unwrap_err(), LedgerError::TooManyValidators);
+        let mut zero = genesis(&[]);
+        zero.finality.checkpoint_interval = 0;
+        assert_eq!(Ledger::new(zero).unwrap_err(), LedgerError::BadFinalityParams);
+    }
+
+    #[test]
+    fn bond_and_unbond_are_refused() {
+        let mut l = solo();
+        let bond = SignedTransfer::sign(Transfer::staking(TxKind::Bond, CHAIN, addr(2), 5, 0), &kp(2)).unwrap();
+        assert_eq!(l.check_transfer(&bond), Err(LedgerError::StakingDisabled));
+        let b = mine_child(&l, None, vec![bond], 9, 0);
+        assert_eq!(l.add_block(b, None), Err(LedgerError::StakingDisabled));
+    }
+
+    #[test]
+    fn quorum_link_justifies_and_successor_link_finalizes() {
+        let mut l = solo();
+        mine_to(&mut l, 2);
+        let (g, c2) = (cp(&l, 0), cp(&l, 2));
+        let v = vote(&l, 1, g, c2);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!((l.finality().justified, l.finality().finalized), (c2, g), "genesis -> 2 justifies 2");
+        mine_to(&mut l, 4);
+        let c4 = cp(&l, 4);
+        let v = vote(&l, 1, c2, c4);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!((l.finality().justified, l.finality().finalized), (c4, c2), "2 -> 4 finalizes 2");
+        assert_eq!(l.boundary(), c2);
+        assert!(l.is_final(1) && l.is_final(2) && !l.is_final(3));
+    }
+
+    #[test]
+    fn exact_quorum_counts_and_just_below_does_not() {
+        let mut l = Ledger::new(genesis_with_validators(&[(1, 1, 1), (2, 1, 1), (3, 1, 1)])).unwrap();
+        mine_to(&mut l, 2);
+        let (g, c2) = (cp(&l, 0), cp(&l, 2));
+        let v = vote(&l, 1, g, c2);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!(l.finality().justified, g, "1 of 3 is below two thirds");
+        assert_eq!(l.finality().tally(&g, &c2).unwrap().weight, 1);
+        let v = vote(&l, 2, g, c2);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!(l.finality().justified, c2, "2 of 3 is exactly two thirds");
+        assert!(crate::finality::is_quorum(2, 3) && !crate::finality::is_quorum(1, 3) && !crate::finality::is_quorum(0, 0));
+    }
+
+    #[test]
+    fn duplicate_votes_wrong_genesis_and_bad_links_are_rejected() {
+        let mut l = Ledger::new(genesis_with_validators(&[(1, 1, 1), (2, 1, 1), (3, 1, 1)])).unwrap();
+        mine_to(&mut l, 2);
+        let (g, c2) = (cp(&l, 0), cp(&l, 2));
+        let v = vote(&l, 1, g, c2);
+        let tip = l.block_at(2).cloned();
+        let twice = mine_body(&l, tip.as_ref(), vec![], vec![v.clone(), v.clone()], vec![], 9, 0);
+        assert_eq!(l.add_block(twice, None), Err(LedgerError::Finality(FinalityError::AlreadyCounted)));
+        mine_votes(&mut l, vec![v.clone()], vec![]);
+        let tip = l.block_at(3).cloned();
+        let again = mine_body(&l, tip.as_ref(), vec![], vec![v], vec![], 9, 0);
+        assert_eq!(l.add_block(again, None), Err(LedgerError::Finality(FinalityError::AlreadyCounted)));
+
+        let mut other = crate::finality::Vote { genesis_id: [7; 64], validator: addr(2), source: g, target: c2 };
+        let wrong = SignedVote::sign(other.clone(), &kp(2)).unwrap();
+        assert_eq!(l.check_vote(&wrong), Err(FinalityError::WrongGenesis));
+        other.genesis_id = l.genesis_id();
+        other.target = Checkpoint::new(3, cp(&l, 3).id);
+        assert_eq!(l.check_vote(&SignedVote::sign(other.clone(), &kp(2)).unwrap()), Err(FinalityError::BadLink));
+        other.target = Checkpoint::new(2, [5; 64]);
+        assert_eq!(l.check_vote(&SignedVote::sign(other.clone(), &kp(2)).unwrap()), Err(FinalityError::NotOnBranch));
+        let mut forged = vote(&l, 2, g, c2);
+        forged.vote.validator = addr(3);
+        assert!(matches!(l.check_vote(&forged), Err(FinalityError::Signature(_))));
+        assert_eq!(l.check_vote(&vote(&l, 4, g, c2)), Err(FinalityError::NotValidator));
+        mine_to(&mut l, 4);
+        assert_eq!(l.check_vote(&vote(&l, 2, c2, cp(&l, 4))), Err(FinalityError::SourceNotJustified));
+    }
+
+    #[test]
+    fn zero_voting_stake_leaves_finality_at_genesis() {
+        let mut l = Ledger::new(genesis(&[(1, 100)])).unwrap();
+        mine_to(&mut l, 4);
+        assert_eq!(l.check_vote(&vote(&l, 1, cp(&l, 0), cp(&l, 2))), Err(FinalityError::NotValidator));
+        assert_eq!(l.finality().finalized.height, 0);
+        assert_eq!(l.boundary().height, 0);
+    }
+
+    #[test]
+    fn skip_link_justifies_and_finality_follows_from_its_target() {
+        let mut l = solo();
+        mine_to(&mut l, 4);
+        let (g, c4) = (cp(&l, 0), cp(&l, 4));
+        let v = vote(&l, 1, g, c4);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!((l.finality().justified, l.finality().finalized), (c4, g), "a skip link justifies only");
+        mine_to(&mut l, 6);
+        let c6 = cp(&l, 6);
+        let v = vote(&l, 1, c4, c6);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!((l.finality().justified, l.finality().finalized), (c6, c4));
+    }
+
+    /// Double-vote evidence by validator 1: checkpoint 2 on the active chain
+    /// and a competing block 2 on a side branch (never stored here).
+    fn double_vote_evidence(l: &mut Ledger) -> SlashEvidence {
+        mine_to(l, 4);
+        let (g, c2) = (cp(l, 0), cp(l, 2));
+        let side = mine_child(l, l.block_at(1), vec![], 7, 5);
+        SlashEvidence::new(vote(l, 1, g, c2), vote(l, 1, g, Checkpoint::new(2, side.id()))).expect("votes conflict")
+    }
+
+    #[test]
+    fn double_vote_evidence_slashes_and_pays_the_miner_an_eighth_at_maturity() {
+        let mut l = Ledger::new(genesis_with_validators(&[(1, 100, 80), (2, 40, 40)])).unwrap();
+        let ev = double_vote_evidence(&mut l);
+        assert!(ev.first.vote.is_double_with(&ev.second.vote));
+        let supply = l.total_supply();
+        let immature = l.immature_rewards().get(&addr(9)).copied().unwrap_or(0);
+        let b = mine_votes(&mut l, vec![], vec![ev.clone()]);
+        assert_eq!(l.account(&addr(1)).locked, 0);
+        assert_eq!(l.account(&addr(1)).balance, 20, "spendable coins are not slashed");
+        assert!(l.finality().is_slashed(&addr(1)));
+        let paid = l.immature_rewards()[&addr(9)] - immature - b.header.reward;
+        assert_eq!(paid, 10, "one eighth of 80");
+        assert_eq!(supply - l.total_supply(), 80, "locked stake leaves circulation; 10 returns at maturity");
+        // The same misconduct cannot be punished twice.
+        let tip = l.block_at(l.height()).cloned();
+        let again = mine_body(&l, tip.as_ref(), vec![], vec![], vec![ev.clone()], 9, 0);
+        assert_eq!(l.add_block(again, None), Err(LedgerError::Finality(FinalityError::AlreadySlashed)));
+        assert_eq!(l.check_evidence(&ev), Err(FinalityError::AlreadySlashed));
+    }
+
+    #[test]
+    fn surround_vote_evidence_is_valid_and_non_conflicting_pairs_are_not() {
+        let mut l = solo();
+        mine_to(&mut l, 6);
+        let (g, c2, c4, c6) = (cp(&l, 0), cp(&l, 2), cp(&l, 4), cp(&l, 6));
+        let outer = vote(&l, 1, g, c6);
+        let inner = vote(&l, 1, c2, c4);
+        assert!(outer.vote.surrounds(&inner.vote));
+        let ev = SlashEvidence::new(inner.clone(), outer.clone()).unwrap();
+        assert_eq!(l.check_evidence(&ev), Ok(()));
+        // Consecutive votes do not conflict.
+        assert!(SlashEvidence::new(vote(&l, 1, g, c2), vote(&l, 1, c2, c4)).is_none());
+        // Same pair, reversed order: rejected so each misconduct has one encoding.
+        let reversed = SlashEvidence { first: ev.second.clone(), second: ev.first.clone() };
+        assert_eq!(reversed.verify(l.genesis(), &l.genesis_id()), Err(FinalityError::NotConflicting));
+    }
+
+    #[test]
+    fn evidence_stops_new_votes_but_keeps_earlier_justification() {
+        let mut l = Ledger::new(genesis_with_validators(&[(1, 100, 100), (2, 1, 1)])).unwrap();
+        mine_to(&mut l, 2);
+        let (g, c2) = (cp(&l, 0), cp(&l, 2));
+        let v = vote(&l, 1, g, c2);
+        mine_votes(&mut l, vec![v], vec![]);
+        assert_eq!(l.finality().justified, c2);
+        mine_to(&mut l, 4);
+        let c4 = cp(&l, 4);
+        let side = mine_child(&l, l.block_at(1), vec![], 7, 5);
+        let ev = SlashEvidence::new(vote(&l, 1, g, c2), vote(&l, 1, g, Checkpoint::new(2, side.id()))).unwrap();
+        let tip = l.block_at(4).cloned();
+        let both = mine_body(&l, tip.as_ref(), vec![], vec![vote(&l, 1, c2, c4)], vec![ev.clone()], 9, 0);
+        assert_eq!(l.add_block(both, None), Err(LedgerError::Finality(FinalityError::Slashed)));
+        mine_votes(&mut l, vec![], vec![ev]);
+        assert_eq!(l.finality().justified, c2, "earlier justification stays");
+        assert_eq!(l.check_vote(&vote(&l, 1, c2, c4)), Err(FinalityError::Slashed));
+    }
+
+    #[test]
+    fn evidence_from_a_competing_branch_is_accepted() {
+        let mut l = solo();
+        let ev = double_vote_evidence(&mut l);
+        // One of the two votes names a block this ledger never stored.
+        assert!(!l.contains(&ev.first.vote.target.id) || !l.contains(&ev.second.vote.target.id));
+        mine_votes(&mut l, vec![], vec![ev]);
+        assert!(l.finality().is_slashed(&addr(1)));
+    }
+
+    #[test]
+    fn better_justified_branch_beats_a_heavier_one() {
+        let mut l = solo();
+        mine_to(&mut l, 2);
+        let (g, c2) = (cp(&l, 0), cp(&l, 2));
+        // Heavier branch from block 2 without votes...
+        let mut heavy = Vec::new();
+        let mut parent = l.block_at(2).cloned();
+        for _ in 0..3 {
+            let b = mine_child(&l, parent.as_ref(), vec![], 7, 0);
+            l.add_block(b.clone(), None).unwrap();
+            parent = Some(b.clone());
+            heavy.push(b);
+        }
+        assert_eq!(l.tip_id(), heavy[2].id());
+        // ...loses to a single lighter block that justifies checkpoint 2.
+        let light = mine_body(&l, l.block_at(2), vec![], vec![vote(&l, 1, g, c2)], vec![], 9, 3);
+        assert!(matches!(l.add_block(light.clone(), None), Ok(AddOutcome::Reorganized { depth: 3, .. })));
+        assert_eq!(l.tip_id(), light.id());
+        assert!(l.cumulative_work() < l.entries[&heavy[2].id()].cumulative_work);
+        // More work on the unjustified branch does not win it back.
+        let more = mine_child(&l, Some(&heavy[2]), vec![], 7, 0);
+        assert_eq!(l.add_block(more, None), Ok(AddOutcome::SideBranch));
+    }
+
+    /// Chain finalizing checkpoint 2, then a better-justified side branch
+    /// from block 4 whose own votes never finalize 2.
+    fn finalize_then_reorg(l: &mut Ledger) -> Vec<Block> {
+        finalize_two(l);
+        let c2 = cp(l, 2);
+        let mut side = Vec::new();
+        let mut parent = l.block_at(4).cloned();
+        for i in 0..3 {
+            let votes = if i == 2 { vec![vote(l, 1, c2, cp_on(l, &parent.as_ref().unwrap().id(), 6))] } else { vec![] };
+            let b = mine_body(l, parent.as_ref(), vec![], votes, vec![], 7, 1);
+            let _ = l.add_block(b.clone(), None);
+            parent = Some(b.clone());
+            side.push(b);
+        }
+        side
+    }
+
+    #[test]
+    fn finalized_boundary_never_drops_and_blocks_crossing_it_are_refused() {
+        let mut l = solo();
+        let side = finalize_then_reorg(&mut l);
+        let c2 = l.boundary();
+        assert_eq!(c2.height, 2);
+        assert_eq!(l.tip_id(), side[2].id(), "the better-justified side branch is active");
+        assert_eq!(l.finality().finalized.height, 0, "its own votes finalize nothing");
+        assert_eq!(l.boundary(), c2, "but the boundary stays");
+        let cross = mine_child(&l, l.block_at(1), vec![], 3, 9);
+        assert_eq!(l.add_block(cross, None), Err(LedgerError::ConflictsWithFinalized));
+    }
+
+    #[test]
+    fn boundary_and_refusal_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let mut store = crate::store::LedgerStore::create(&path, genesis_with_validators(&[(1, 100, 100)])).unwrap();
+        let mut l = store.ledger().clone();
+        finalize_then_reorg(&mut l);
+        // Replay the same acceptance order through the store.
+        for b in stored_order(&l) {
+            let _ = store.add_block(b, None);
+        }
+        let boundary = store.ledger().boundary();
+        assert_eq!(boundary.height, 2);
+        drop(store);
+        let mut reopened = crate::store::LedgerStore::open(&path).unwrap();
+        assert_eq!(reopened.ledger().boundary(), boundary);
+        assert_eq!(reopened.ledger().tip_id(), l.tip_id());
+        let cross = mine_child(reopened.ledger(), reopened.ledger().block_at(1), vec![], 3, 9);
+        assert_eq!(reopened.add_block(cross, None), Err(LedgerError::ConflictsWithFinalized));
+    }
+
+    /// Blocks in an order that replays: by height, active-chain blocks first.
+    fn stored_order(l: &Ledger) -> Vec<Block> {
+        let mut all: Vec<Block> = l.entries.values().map(|e| e.block.clone()).collect();
+        all.sort_by_key(|b| (b.height(), l.main_height_of(&b.id()).is_none()));
+        all
+    }
+
+    #[test]
+    fn certificate_lets_a_late_joiner_recover_the_boundary() {
+        let mut l = solo();
+        finalize_then_reorg(&mut l);
+        let cert = l.certificate();
+        assert_eq!(cert.finalized(l.genesis_id()), l.boundary());
+        assert_eq!(cert.verify(l.genesis(), l.genesis_id(), l.validators()), Ok(l.boundary()));
+
+        // A fresh node syncs only the active chain: the vote finalizing 2 was orphaned.
+        let mut late = Ledger::new(l.genesis().clone()).unwrap();
+        for b in l.blocks() {
+            late.add_block(b.clone(), None).unwrap();
+        }
+        assert_eq!(late.boundary().height, 0);
+        assert_eq!(late.apply_certificate(cert.clone()), Ok(true));
+        assert_eq!(late.boundary(), l.boundary());
+        assert_eq!(late.apply_certificate(cert.clone()), Ok(false), "idempotent");
+        let cross = mine_child(&late, late.block_at(1), vec![], 3, 9);
+        assert_eq!(late.add_block(cross, None), Err(LedgerError::ConflictsWithFinalized));
+        // And a node that has nothing yet still refuses a crossing branch.
+        let mut empty = Ledger::new(l.genesis().clone()).unwrap();
+        empty.apply_certificate(cert.clone()).unwrap();
+        let wrong = mine_child(&empty, None, vec![], 3, 9);
+        assert_eq!(empty.add_block(wrong, None), Err(LedgerError::ConflictsWithFinalized));
+        empty.add_block(l.block_at(1).unwrap().clone(), None).unwrap();
+
+        // Tampering breaks verification.
+        let mut bad = cert.clone();
+        bad.links.last_mut().unwrap().votes.clear();
+        assert!(bad.verify(l.genesis(), l.genesis_id(), l.validators()).is_err());
+        let mut bad = cert;
+        bad.headers.pop();
+        assert!(bad.verify(l.genesis(), l.genesis_id(), l.validators()).is_err());
+    }
+
+    #[test]
+    fn conflicting_finality_halts_the_ledger() {
+        // Validator 1 equivocates across two forks, finalizing 2 on each.
+        let g = genesis_with_validators(&[(1, 100, 100)]);
+        let mut x = Ledger::new(g.clone()).unwrap();
+        finalize_two(&mut x);
+        let mut y = Ledger::new(g).unwrap();
+        let first = mine_child(&y, None, vec![], 7, 11);
+        y.add_block(first, None).unwrap();
+        finalize_two(&mut y);
+        assert_ne!(x.boundary(), y.boundary());
+        let err = x.apply_certificate(y.certificate()).unwrap_err();
+        assert!(matches!(err, LedgerError::FinalityConflict(_)));
+        assert!(x.halted().is_some());
+        let next = mine_child(&x, x.block_at(x.height()), vec![], 9, 0);
+        assert!(matches!(x.add_block(next, None), Err(LedgerError::Halted(_))));
+    }
+
+    #[test]
+    fn certificate_is_saved_and_reloaded_by_the_store() {
+        let mut l = solo();
+        finalize_then_reorg(&mut l);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let mut store = crate::store::LedgerStore::create(&path, l.genesis().clone()).unwrap();
+        for b in l.blocks() {
+            store.add_block(b.clone(), None).unwrap();
+        }
+        assert!(store.apply_certificate(l.certificate()).unwrap());
+        drop(store);
+        let reopened = crate::store::LedgerStore::open(&path).unwrap();
+        assert_eq!(reopened.ledger().boundary(), l.boundary());
     }
 }

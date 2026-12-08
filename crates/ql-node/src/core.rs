@@ -1,7 +1,8 @@
-//! Chain state of a running node: the proof-of-work ledger, the mempool, and
-//! recently seen transfer ids. Every change is published on an event channel
-//! that the network layer gossips to peers, and bumps a generation counter
-//! that miners watch so they restart on a new tip.
+//! Chain state of a running node: the ledger (proof of work plus checkpoint
+//! finality), the transfer mempool, the finality vote pool, and recently seen
+//! ids. Every change is published on an event channel that the network layer
+//! gossips to peers, and bumps a generation counter that miners watch so they
+//! restart on a new tip.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,8 +12,8 @@ use tokio::sync::broadcast;
 
 use ql_core::{Address, SignedTransfer};
 use ql_ledger::{
-    AddOutcome, Block, BlockHeader, BlockId, Genesis, Ledger, LedgerError, LedgerStore, MAX_BLOCK_TRANSFERS, Mempool,
-    MempoolLimits,
+    AddOutcome, Block, BlockHeader, BlockId, Checkpoint, FinalityCertificate, Genesis, Ledger, LedgerError, LedgerStore,
+    MAX_BLOCK_TRANSFERS, Mempool, MempoolLimits, Seed, SignedVote, SlashEvidence, VoteAdmit, VotePool, mine,
 };
 
 use crate::seen::{Id, SeenSet};
@@ -27,7 +28,9 @@ pub enum Source {
 #[derive(Debug, Clone)]
 pub enum Event {
     NewTransfer { id: Id, source: Source },
-    /// The main chain has a new tip (extended or reorganized).
+    NewVote { id: Id, source: Source },
+    NewEvidence { id: Id, source: Source },
+    /// The active chain has a new tip (extended or reorganized).
     NewTip { height: u64, source: Source },
 }
 
@@ -41,17 +44,54 @@ impl CoreConfig {
     pub const DEFAULT: CoreConfig = CoreConfig { limits: MempoolLimits::DEFAULT, seen_capacity: 100_000 };
 }
 
+/// Everything a miner needs for the next block: the header (nonce 0), the
+/// transfers it commits to, and the RandomX key its proof of work uses.
+#[derive(Debug, Clone)]
+pub struct BlockTemplate {
+    pub header: BlockHeader,
+    pub transfers: Vec<SignedTransfer>,
+    pub votes: Vec<SignedVote>,
+    pub evidence: Vec<SlashEvidence>,
+    pub seed: Seed,
+}
+
+impl BlockTemplate {
+    /// Search nonces in RandomX light mode until one meets the difficulty.
+    /// For tests and one-off blocks; `Miner` works in short rounds instead.
+    pub fn solve(mut self) -> Block {
+        self.header.nonce = mine(&self.header, &self.seed, 0, u64::MAX).expect("some nonce meets the difficulty");
+        self.into_block()
+    }
+
+    /// The block this template describes, with whatever nonce the header has.
+    pub fn into_block(self) -> Block {
+        Block { header: self.header, transfers: self.transfers, votes: self.votes, evidence: self.evidence }
+    }
+}
+
 /// Main-chain tip summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tip {
     pub height: u64,
     pub id: BlockId,
     pub cumulative_work: u128,
+    /// Highest checkpoint the active chain justifies.
+    pub justified: Checkpoint,
+    /// The node's finalized boundary.
+    pub finalized: Checkpoint,
+}
+
+impl Tip {
+    /// Fork-choice rank as peers compare it: justified height, then work.
+    pub fn rank(&self) -> (u64, u128) {
+        (self.justified.height, self.cumulative_work)
+    }
 }
 
 struct State {
     store: LedgerStore,
     mempool: Mempool,
+    votes: VotePool,
     seen: SeenSet,
 }
 
@@ -84,7 +124,12 @@ pub fn work_from_bytes(bytes: &[u8]) -> u128 {
 impl NodeCore {
     pub fn new(store: LedgerStore, config: CoreConfig) -> Arc<Self> {
         let (events, _) = broadcast::channel(4096);
-        let state = State { store, mempool: Mempool::new(config.limits), seen: SeenSet::new(config.seen_capacity) };
+        let state = State {
+            store,
+            mempool: Mempool::new(config.limits),
+            votes: VotePool::new(),
+            seen: SeenSet::new(config.seen_capacity),
+        };
         Arc::new(NodeCore { config, state: Mutex::new(state), events, generation: AtomicU64::new(0) })
     }
 
@@ -126,7 +171,100 @@ impl NodeCore {
     pub fn tip(&self) -> Tip {
         let s = self.state();
         let l = s.store.ledger();
-        Tip { height: l.height(), id: l.tip_id(), cumulative_work: l.cumulative_work() }
+        Tip {
+            height: l.height(),
+            id: l.tip_id(),
+            cumulative_work: l.cumulative_work(),
+            justified: l.finality().justified,
+            finalized: l.boundary(),
+        }
+    }
+
+    /// Read the vote pool together with the ledger.
+    pub fn with_votes<R>(&self, f: impl FnOnce(&Ledger, &VotePool) -> R) -> R {
+        let s = self.state();
+        f(s.store.ledger(), &s.votes)
+    }
+
+    /// Why the store refuses blocks after a failed write, if it does.
+    pub fn needs_recovery(&self) -> Option<String> {
+        self.state().store.needs_recovery().map(str::to_string)
+    }
+
+    /// Admit a finality vote to the pool and announce it. Conflicting votes
+    /// are relayed too (so peers can detect them) and produce evidence.
+    pub fn submit_vote(&self, sv: SignedVote, source: Source) -> Result<VoteAdmit, LedgerError> {
+        let id = sv.id();
+        let (admit, new_evidence) = {
+            let mut guard = self.state();
+            let State { store, votes, seen, .. } = &mut *guard;
+            seen.insert(id);
+            let before = votes.evidence().len();
+            let admit = votes.add_vote(store.ledger(), sv)?;
+            let new: Vec<Id> = votes.evidence()[before..].iter().map(SlashEvidence::id).collect();
+            for e in &new {
+                seen.insert(*e);
+            }
+            (admit, new)
+        };
+        self.publish(Event::NewVote { id, source: source.clone() });
+        for e in new_evidence {
+            self.publish(Event::NewEvidence { id: e, source: Source::Local });
+        }
+        Ok(admit)
+    }
+
+    /// Admit slashing evidence and announce it.
+    pub fn submit_evidence(&self, ev: SlashEvidence, source: Source) -> Result<bool, LedgerError> {
+        let id = ev.id();
+        let new = {
+            let mut guard = self.state();
+            let State { store, votes, seen, .. } = &mut *guard;
+            seen.insert(id);
+            votes.add_evidence(store.ledger(), ev)?
+        };
+        if new {
+            self.publish(Event::NewEvidence { id, source });
+        }
+        Ok(new)
+    }
+
+    pub fn votes_by_id(&self, ids: &[Id]) -> Vec<SignedVote> {
+        self.state().votes.votes().iter().filter(|v| ids.contains(&v.id())).cloned().collect()
+    }
+
+    pub fn evidence_by_id(&self, ids: &[Id]) -> Vec<SlashEvidence> {
+        self.state().votes.evidence().iter().filter(|e| ids.contains(&e.id())).cloned().collect()
+    }
+
+    /// Ids of every pending vote and evidence item (offered to new peers).
+    pub fn pending_vote_ids(&self) -> (Vec<Id>, Vec<Id>) {
+        let s = self.state();
+        (s.votes.votes().iter().map(SignedVote::id).collect(), s.votes.evidence().iter().map(SlashEvidence::id).collect())
+    }
+
+    /// Certificate proving our finalized boundary, for peers.
+    pub fn certificate(&self) -> FinalityCertificate {
+        self.state().store.ledger().certificate()
+    }
+
+    /// Verify a peer's certificate and raise the boundary if it is higher.
+    pub fn apply_certificate(&self, cert: FinalityCertificate) -> Result<bool, LedgerError> {
+        let raised = {
+            let mut guard = self.state();
+            let State { store, mempool, votes, .. } = &mut *guard;
+            let raised = store.apply_certificate(cert)?;
+            if raised {
+                mempool.reconcile(store.ledger(), Vec::new(), now_ms());
+                votes.reconcile(store.ledger(), &[]);
+            }
+            raised
+        };
+        if raised {
+            let height = self.tip().height;
+            self.publish(Event::NewTip { height, source: Source::Local });
+        }
+        Ok(raised)
     }
 
     pub fn locator(&self) -> Vec<BlockId> {
@@ -146,7 +284,7 @@ impl NodeCore {
     pub fn submit(&self, st: SignedTransfer, source: Source) -> Result<Id, LedgerError> {
         let id = {
             let mut guard = self.state();
-            let State { store, mempool, seen } = &mut *guard;
+            let State { store, mempool, seen, .. } = &mut *guard;
             seen.insert(st.id());
             mempool.add(store.ledger(), st, now_ms())?
         };
@@ -160,38 +298,55 @@ impl NodeCore {
         s.mempool.pending().iter().filter(|p| ids.contains(&p.id)).map(|p| p.transfer.clone()).collect()
     }
 
-    /// Validate and add a block mined here or received from a peer. On a new
-    /// tip, transfers from blocks a reorganization removed go back to the
-    /// mempool and the tip is announced.
+    /// Validate, persist and add a block mined here or received from a peer.
+    /// Its votes are checked for conflicts with votes seen before (any
+    /// branch). On a new tip, transfers and votes from blocks a
+    /// reorganization removed go back to the pools and the tip is announced.
     pub fn submit_block(&self, block: Block, source: Source) -> Result<AddOutcome, LedgerError> {
-        let (outcome, height) = {
+        let (outcome, height, new_evidence) = {
             let mut guard = self.state();
-            let State { store, mempool, seen } = &mut *guard;
-            for st in &block.transfers {
-                seen.insert(st.id());
+            let State { store, mempool, votes, seen } = &mut *guard;
+            for id in block.transfers.iter().map(SignedTransfer::id).chain(block.votes.iter().map(SignedVote::id)) {
+                seen.insert(id);
             }
-            let outcome = store.add_block(block, Some(now_secs()))?;
-            let returned = match &outcome {
-                AddOutcome::Reorganized { undone, .. } => undone.iter().flat_map(|b| b.transfers.clone()).collect(),
-                _ => Vec::new(),
+            let outcome = store.add_block(block.clone(), Some(now_secs()))?;
+            let evidence: Vec<Id> = votes.observe_block(store.ledger(), &block).iter().map(SlashEvidence::id).collect();
+            let undone: &[Block] = match &outcome {
+                AddOutcome::Reorganized { undone, .. } => undone,
+                _ => &[],
             };
             if outcome != AddOutcome::SideBranch {
+                let returned = undone.iter().flat_map(|b| b.transfers.clone()).collect();
                 mempool.reconcile(store.ledger(), returned, now_ms());
+                votes.reconcile(store.ledger(), undone);
             }
-            (outcome, store.ledger().height())
+            (outcome, store.ledger().height(), evidence)
         };
+        for id in new_evidence {
+            self.publish(Event::NewEvidence { id, source: Source::Local });
+        }
         if outcome != AddOutcome::SideBranch {
             self.publish(Event::NewTip { height, source });
         }
         Ok(outcome)
     }
 
-    /// Header (nonce 0) and transfers for the next block paying `miner`.
-    pub fn block_template(&self, miner: Address) -> Result<(BlockHeader, Vec<SignedTransfer>), LedgerError> {
+    /// Template for the next block on the current tip, paying `miner`, with
+    /// pending transfers, votes and evidence.
+    pub fn block_template(&self, miner: Address) -> Result<BlockTemplate, LedgerError> {
         let s = self.state();
+        let ledger = s.store.ledger();
+        if let Some(m) = s.store.needs_recovery() {
+            return Err(LedgerError::NeedsRecovery(m.to_string()));
+        }
+        if let Some(h) = ledger.halted() {
+            return Err(LedgerError::Halted(h.to_string()));
+        }
         let transfers = s.mempool.select(MAX_BLOCK_TRANSFERS);
-        let header = s.store.ledger().template(miner, &transfers, now_secs())?;
-        Ok((header, transfers))
+        let (votes, evidence) = s.votes.select(ledger);
+        let header = ledger.template(miner, &transfers, &votes, &evidence, now_secs())?;
+        let seed = ledger.seed_after(&ledger.tip_id());
+        Ok(BlockTemplate { header, transfers, votes, evidence, seed })
     }
 }
 
@@ -199,7 +354,7 @@ impl NodeCore {
 pub(crate) mod test_util {
     use super::*;
     use ql_core::{Keypair, Scheme, Transfer};
-    use ql_ledger::{Allocation, PowParams, mine_next};
+    use ql_ledger::{Allocation, FinalityParams, PowParams};
 
     pub const CHAIN: &str = "ql-test";
 
@@ -215,14 +370,15 @@ pub(crate) mod test_util {
         Genesis {
             chain_id: CHAIN.into(),
             allowed_schemes: Scheme::ALL.to_vec(),
-            pow: PowParams { target_block_secs: 1, initial_difficulty: 16 },
+            pow: PowParams { target_block_secs: 1, initial_difficulty: 2 },
+            finality: FinalityParams { checkpoint_interval: 2 },
             timestamp: now_secs() - 1_000,
-            allocations: vec![Allocation { address: addr(1), amount: 1_000 }],
+            allocations: vec![Allocation::new(addr(1), 1_000), Allocation { address: addr(5), amount: 100, voting: 100 }],
         }
     }
 
     pub fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-        let tr = Transfer { chain_id: CHAIN.into(), sender: addr(from), recipient: addr(to), amount, nonce };
+        let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
         SignedTransfer::sign(tr, &kp(from)).unwrap()
     }
 
@@ -232,8 +388,7 @@ pub(crate) mod test_util {
 
     /// Mine one block with the core's mempool and submit it.
     pub fn mine_one(c: &NodeCore, miner: u8) -> Block {
-        let (header, transfers) = c.block_template(addr(miner)).unwrap();
-        let block = c.with_state(|l, _| mine_next(l, transfers, header.miner, header.timestamp)).unwrap();
+        let block = c.block_template(addr(miner)).unwrap().solve();
         c.submit_block(block.clone(), Source::Local).unwrap();
         block
     }

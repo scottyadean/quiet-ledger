@@ -4,7 +4,7 @@
 //! from genesis. Plus persistence of side branches and tamper detection.
 
 use ql_core::{Address, Keypair, Scheme, SignedTransfer, Transfer};
-use ql_ledger::{AddOutcome, Allocation, Block, Genesis, LedgerError, LedgerStore, PowParams, mine_next};
+use ql_ledger::{AddOutcome, Allocation, Block, FinalityParams, Genesis, LedgerError, LedgerStore, PowParams, mine_next};
 
 const T0: u64 = 1_700_000_000;
 
@@ -12,14 +12,15 @@ fn genesis(chain_id: &str, allocations: Vec<Allocation>) -> Genesis {
     Genesis {
         chain_id: chain_id.into(),
         allowed_schemes: Scheme::ALL.to_vec(),
-        pow: PowParams { target_block_secs: 60, initial_difficulty: 16 },
+        pow: PowParams { target_block_secs: 60, initial_difficulty: 4 },
+        finality: FinalityParams::MAINNET,
         timestamp: T0,
         allocations,
     }
 }
 
 fn transfer(chain: &str, from: &Keypair, to: Address, amount: u64, nonce: u64) -> SignedTransfer {
-    let t = Transfer { chain_id: chain.into(), sender: Address::of(from), recipient: to, amount, nonce };
+    let t = Transfer::new(chain, Address::of(from), to, amount, nonce);
     SignedTransfer::sign(t, from).unwrap()
 }
 
@@ -39,7 +40,7 @@ fn transfer_survives_restart_and_replay() {
     let bob = Scheme::SlhDsaSha2_128s.generate().unwrap();
     let (a, b) = (Address::of(&alice), Address::of(&bob));
 
-    let g = genesis("ql-local", vec![Allocation { address: a, amount: 100 }, Allocation { address: b, amount: 0 }]);
+    let g = genesis("ql-local", vec![Allocation::new(a, 100), Allocation::new(b, 0)]);
     let mut store = LedgerStore::create(&path, g).unwrap();
     let st = transfer("ql-local", &alice, b, 10, 0);
     mine(&mut store, vec![st.clone()], a);
@@ -61,7 +62,7 @@ fn side_branches_and_fork_choice_survive_restart() {
     let path = dir.path().join("ledger.jsonl");
     let alice = Scheme::MlDsa44.generate().unwrap();
     let a = Address::of(&alice);
-    let mut store = LedgerStore::create(&path, genesis("c", vec![Allocation { address: a, amount: 100 }])).unwrap();
+    let mut store = LedgerStore::create(&path, genesis("c", vec![Allocation::new(a, 100)])).unwrap();
 
     let main1 = mine(&mut store, vec![], a);
     mine(&mut store, vec![], a);
@@ -107,7 +108,7 @@ fn tampered_file_fails_replay() {
     let alice = Scheme::MlDsa44.generate().unwrap();
     let bob = Address::of(&Scheme::MlDsa44.generate().unwrap());
     let a = Address::of(&alice);
-    let mut store = LedgerStore::create(&path, genesis("c", vec![Allocation { address: a, amount: 100 }])).unwrap();
+    let mut store = LedgerStore::create(&path, genesis("c", vec![Allocation::new(a, 100)])).unwrap();
     mine(&mut store, vec![transfer("c", &alice, bob, 10, 0)], a);
     drop(store);
 
@@ -142,9 +143,11 @@ fn unfinished_last_line_is_ignored() {
     drop(store);
 
     let mut text = std::fs::read_to_string(&path).unwrap();
+    let complete = text.len();
     text.push_str("{\"header\":{\"version\":1,\"hei");
     std::fs::write(&path, text).unwrap();
     assert_eq!(LedgerStore::open(&path).unwrap().ledger().height(), 1);
+    assert_eq!(std::fs::read(&path).unwrap().len(), complete, "unfinished record truncated on open");
 }
 
 #[test]

@@ -1,27 +1,56 @@
 //! Genesis and proof-of-work blocks.
 //!
 //! A block's id is SHA-512 of its header (used for linking, like every other
-//! ledger hash). Its proof of work is SHA-256d of the same header bytes,
-//! checked against the header's difficulty.
+//! ledger hash). Its proof of work is RandomX of the same header bytes, keyed
+//! by an earlier block (`pow::seed_height`), checked against the header's
+//! difficulty.
 
 use serde::{Deserialize, Serialize};
 
 use ql_core::hash::{len_prefixed, sha512};
 use ql_core::{Address, Scheme, SignedTransfer};
 
+use crate::finality::{FinalityParams, SignedVote, SlashEvidence};
 use crate::pow::{meets_difficulty, pow_hash};
+use crate::randomx::Seed;
 
-const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v3";
-const HEADER_DOMAIN: &[u8] = b"QL-HEADER-v1";
+// v5: RandomX proof of work, finality settings and validator stake.
+const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v5";
+const HEADER_DOMAIN: &[u8] = b"QL-HEADER-v3";
 const TRANSFERS_DOMAIN: &[u8] = b"QL-TRANSFERS-v1";
-pub const HEADER_VERSION: u32 = 1;
+const VOTES_DOMAIN: &[u8] = b"QL-VOTES-v1";
+const EVIDENCE_DOMAIN: &[u8] = b"QL-EVIDENCES-v1";
+/// 3: commits to finality votes and slashing evidence (2 was RandomX
+/// without finality, 1 was SHA-256d).
+pub const HEADER_VERSION: u32 = 3;
+/// Most finality votes in one block.
+pub const MAX_BLOCK_VOTES: usize = 64;
+/// Most slashing evidence items in one block.
+pub const MAX_BLOCK_EVIDENCE: usize = 16;
 
 pub type BlockId = [u8; 64];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
     pub address: Address,
+    /// Total coins, including `voting`.
     pub amount: u64,
+    /// Part of `amount` locked as finality voting stake: this address is a
+    /// genesis validator with this weight. Locked for this protocol version
+    /// and slashable; the rest is spendable.
+    #[serde(default)]
+    pub voting: u64,
+}
+
+impl Allocation {
+    pub fn new(address: Address, amount: u64) -> Self {
+        Allocation { address, amount, voting: 0 }
+    }
+
+    /// Spendable part of the allocation.
+    pub fn spendable(&self) -> u64 {
+        self.amount.saturating_sub(self.voting)
+    }
 }
 
 /// Consensus parameters fixed at genesis.
@@ -34,7 +63,9 @@ pub struct PowParams {
 }
 
 impl PowParams {
-    pub const MAINNET: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 1 << 24 };
+    /// Initial difficulty is about 5 minutes for one CPU core in RandomX fast
+    /// mode (roughly 500 hashes/s); LWMA takes over from the next block.
+    pub const MAINNET: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 1 << 17 };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +74,7 @@ pub struct Genesis {
     /// Signature schemes transfers may use.
     pub allowed_schemes: Vec<Scheme>,
     pub pow: PowParams,
+    pub finality: FinalityParams,
     /// Unix seconds; the first block must be later than this.
     pub timestamp: u64,
     /// Coins that exist before mining (empty for a fair launch).
@@ -58,11 +90,13 @@ impl Genesis {
             len_prefixed(&self.allowed_schemes.iter().map(|s| s.tag()).collect::<Vec<u8>>()),
             self.pow.target_block_secs.to_be_bytes().to_vec(),
             self.pow.initial_difficulty.to_be_bytes().to_vec(),
+            self.finality.checkpoint_interval.to_be_bytes().to_vec(),
             self.timestamp.to_be_bytes().to_vec(),
         ];
         for a in &self.allocations {
             parts.push(a.address.0.to_vec());
             parts.push(a.amount.to_be_bytes().to_vec());
+            parts.push(a.voting.to_be_bytes().to_vec());
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         sha512(&refs)
@@ -93,6 +127,12 @@ pub struct BlockHeader {
     /// Commitment to the ordered list of transfer ids.
     #[serde(with = "ql_core::hex_bytes")]
     pub transfers_root: Vec<u8>,
+    /// Commitment to the ordered list of finality vote ids.
+    #[serde(with = "ql_core::hex_bytes")]
+    pub votes_root: Vec<u8>,
+    /// Commitment to the ordered list of slashing evidence ids.
+    #[serde(with = "ql_core::hex_bytes")]
+    pub evidence_root: Vec<u8>,
     pub nonce: u64,
 }
 
@@ -100,7 +140,7 @@ impl BlockHeader {
     /// Deterministic encoding hashed for both the id and the proof of work.
     /// The nonce is last so a miner can rewrite only the final 8 bytes.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_DOMAIN.len() + 4 + 8 + 68 + 8 + 8 + 32 + 8 + 68 + 8);
+        let mut out = Vec::with_capacity(HEADER_DOMAIN.len() + 4 + 8 + 68 + 8 + 8 + 32 + 8 + 3 * 68 + 8);
         out.extend_from_slice(HEADER_DOMAIN);
         out.extend_from_slice(&self.version.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
@@ -110,6 +150,8 @@ impl BlockHeader {
         out.extend_from_slice(&self.miner.0);
         out.extend_from_slice(&self.reward.to_be_bytes());
         out.extend_from_slice(&len_prefixed(&self.transfers_root));
+        out.extend_from_slice(&len_prefixed(&self.votes_root));
+        out.extend_from_slice(&len_prefixed(&self.evidence_root));
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out
     }
@@ -118,12 +160,13 @@ impl BlockHeader {
         sha512(&[&self.bytes()])
     }
 
-    pub fn pow_hash(&self) -> [u8; 32] {
-        pow_hash(&self.bytes())
+    /// RandomX hash of the header under `seed` (`Ledger::seed_after` its parent).
+    pub fn pow_hash(&self, seed: &Seed) -> [u8; 32] {
+        pow_hash(seed, &self.bytes())
     }
 
-    pub fn meets_difficulty(&self) -> bool {
-        meets_difficulty(&self.pow_hash(), self.difficulty)
+    pub fn meets_difficulty(&self, seed: &Seed) -> bool {
+        meets_difficulty(&self.pow_hash(seed), self.difficulty)
     }
 }
 
@@ -134,17 +177,40 @@ pub const NONCE_LEN: usize = 8;
 pub struct Block {
     pub header: BlockHeader,
     pub transfers: Vec<SignedTransfer>,
+    #[serde(default)]
+    pub votes: Vec<SignedVote>,
+    #[serde(default)]
+    pub evidence: Vec<SlashEvidence>,
 }
 
-/// Commitment to the ordered transfer ids.
-pub fn transfers_root(transfers: &[SignedTransfer]) -> Vec<u8> {
-    let ids: Vec<[u8; 64]> = transfers.iter().map(SignedTransfer::id).collect();
-    let mut parts: Vec<&[u8]> = vec![TRANSFERS_DOMAIN];
+/// SHA-512 over a domain and an ordered list of ids.
+fn ids_root(domain: &[u8], ids: &[[u8; 64]]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = vec![domain];
     parts.extend(ids.iter().map(|i| i.as_slice()));
     sha512(&parts).to_vec()
 }
 
+/// Commitment to the ordered transfer ids.
+pub fn transfers_root(transfers: &[SignedTransfer]) -> Vec<u8> {
+    ids_root(TRANSFERS_DOMAIN, &transfers.iter().map(SignedTransfer::id).collect::<Vec<_>>())
+}
+
+/// Commitment to the ordered vote ids.
+pub fn votes_root(votes: &[SignedVote]) -> Vec<u8> {
+    ids_root(VOTES_DOMAIN, &votes.iter().map(SignedVote::id).collect::<Vec<_>>())
+}
+
+/// Commitment to the ordered evidence ids.
+pub fn evidence_root(evidence: &[SlashEvidence]) -> Vec<u8> {
+    ids_root(EVIDENCE_DOMAIN, &evidence.iter().map(SlashEvidence::id).collect::<Vec<_>>())
+}
+
 impl Block {
+    /// A block with transfers only (no votes or evidence).
+    pub fn new(header: BlockHeader, transfers: Vec<SignedTransfer>) -> Self {
+        Block { header, transfers, votes: Vec::new(), evidence: Vec::new() }
+    }
+
     pub fn id(&self) -> BlockId {
         self.header.id()
     }
@@ -153,31 +219,58 @@ impl Block {
         self.header.height
     }
 
-    pub fn transfers_root_is_valid(&self) -> bool {
+    /// The header commits to exactly these transfers, votes and evidence.
+    pub fn body_matches_header(&self) -> bool {
         transfers_root(&self.transfers) == self.header.transfers_root
+            && votes_root(&self.votes) == self.header.votes_root
+            && evidence_root(&self.evidence) == self.header.evidence_root
     }
 
-    /// On-ledger size: header plus transfers.
+    /// On-ledger size: header, transfers, votes and evidence.
     pub fn size_bytes(&self) -> usize {
-        self.header.bytes().len() + self.transfers.iter().map(SignedTransfer::wire_size).sum::<usize>()
+        self.header.bytes().len()
+            + self.transfers.iter().map(SignedTransfer::wire_size).sum::<usize>()
+            + self.votes.iter().map(SignedVote::wire_size).sum::<usize>()
+            + self.evidence.iter().map(SlashEvidence::wire_size).sum::<usize>()
     }
 }
 
-/// Search nonces for a header meeting its difficulty, starting at `start` and
-/// trying at most `attempts`. Returns the winning nonce. The header bytes are
-/// built once; only the trailing nonce bytes change per attempt.
-pub fn mine(header: &BlockHeader, start: u64, attempts: u64) -> Option<u64> {
+/// Result of one bounded nonce search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MineRound {
+    /// Winning nonce, if one met the difficulty.
+    pub found: Option<u64>,
+    /// Hashes computed.
+    pub hashes: u64,
+    /// Lowest (best) hash seen this round.
+    pub best_hash: [u8; 32],
+}
+
+/// Search nonces for a header meeting its difficulty with the given hash
+/// function, starting at `start` and trying at most `attempts`. The header
+/// bytes are built once; only the trailing nonce bytes change per attempt.
+pub fn mine_with(header: &BlockHeader, start: u64, attempts: u64, mut hash: impl FnMut(&[u8]) -> [u8; 32]) -> MineRound {
     let mut bytes = header.bytes();
     let at = bytes.len() - NONCE_LEN;
+    let mut round = MineRound { found: None, hashes: 0, best_hash: [0xff; 32] };
     let mut nonce = start;
-    for _ in 0..attempts {
+    while round.hashes < attempts {
         bytes[at..].copy_from_slice(&nonce.to_be_bytes());
-        if meets_difficulty(&pow_hash(&bytes), header.difficulty) {
-            return Some(nonce);
+        let h = hash(&bytes);
+        round.hashes += 1;
+        round.best_hash = round.best_hash.min(h);
+        if meets_difficulty(&h, header.difficulty) {
+            round.found = Some(nonce);
+            break;
         }
         nonce = nonce.wrapping_add(1);
     }
-    None
+    round
+}
+
+/// `mine_with` using RandomX in light mode under `seed`. Returns the winning nonce.
+pub fn mine(header: &BlockHeader, seed: &Seed, start: u64, attempts: u64) -> Option<u64> {
+    mine_with(header, start, attempts, |b| pow_hash(seed, b)).found
 }
 
 #[cfg(test)]
@@ -194,6 +287,8 @@ mod tests {
             miner: Address([1; 32]),
             reward: 5,
             transfers_root: transfers_root(&[]),
+            votes_root: votes_root(&[]),
+            evidence_root: evidence_root(&[]),
             nonce: 0,
         }
     }
@@ -209,15 +304,33 @@ mod tests {
         assert_eq!(&b[b.len() - NONCE_LEN..], &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
+    const SEED: Seed = [3; 32];
+
     #[test]
     fn mining_finds_a_valid_nonce() {
-        let mut h = header(1_000);
-        let nonce = mine(&h, 0, 1_000_000).expect("difficulty 1000 is easy");
+        let mut h = header(8);
+        let nonce = mine(&h, &SEED, 0, 100_000).expect("difficulty 8 is easy");
         h.nonce = nonce;
-        assert!(h.meets_difficulty());
-        h.nonce = nonce.wrapping_add(1);
-        // Almost certainly not valid at the next nonce; check the id changes at least.
-        assert_ne!(h.id(), { let mut g = h.clone(); g.nonce = nonce; g.id() });
+        assert!(h.meets_difficulty(&SEED));
+        assert_eq!(h.pow_hash(&SEED), pow_hash(&SEED, &h.bytes()));
+    }
+
+    #[test]
+    fn mine_with_reports_hashes_and_best() {
+        // A fake hash that counts down: the 3rd attempt is the first to meet difficulty 2.
+        let h = header(2);
+        let mut calls = 0u8;
+        let round = mine_with(&h, 10, 100, |_| {
+            calls += 1;
+            let mut out = [0xff; 32];
+            out[0] = 0xff - calls * 0x30;
+            out
+        });
+        assert_eq!(round.found, Some(12));
+        assert_eq!(round.hashes, 3);
+        assert_eq!(round.best_hash[0], 0xff - 3 * 0x30);
+        let none = mine_with(&h, 0, 5, |_| [0xff; 32]);
+        assert_eq!((none.found, none.hashes, none.best_hash), (None, 5, [0xff; 32]));
     }
 
     #[test]
@@ -231,6 +344,8 @@ mod tests {
             BlockHeader { miner: Address([2; 32]), ..base.clone() },
             BlockHeader { reward: 6, ..base.clone() },
             BlockHeader { transfers_root: vec![0; 64], ..base.clone() },
+            BlockHeader { votes_root: vec![0; 64], ..base.clone() },
+            BlockHeader { evidence_root: vec![0; 64], ..base.clone() },
             BlockHeader { nonce: 1, ..base.clone() },
         ];
         for v in variants {

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use ql_core::{Address, Scheme, SignedTransfer, Transfer};
-use ql_ledger::{Allocation, Genesis, LedgerStore, PowParams, mine_next};
+use ql_ledger::{Allocation, FinalityParams, Genesis, LedgerStore, PowParams, mine_next};
+use ql_node::staking::{VoteJournal, journal_path};
 
 use crate::BoxResult;
 use crate::keystore::KdfParams;
@@ -132,26 +133,49 @@ impl Node {
     }
 
     /// Create a new chain. `allocations` are coins that exist before mining
-    /// (leave empty for a fair launch).
-    pub fn init(
-        &self,
-        chain_id: &str,
-        allocations: &[(String, u64)],
-        allowed_schemes: &[Scheme],
-        pow: PowParams,
-    ) -> BoxResult<LedgerStore> {
-        let allocations = allocations
-            .iter()
-            .map(|(who, amount)| Ok(Allocation { address: self.resolve(who)?, amount: *amount }))
+    /// (leave empty for a fair launch); `validators` lock part of an
+    /// allocation (or a new allocation of that size) as finality voting stake.
+    pub fn init(&self, spec: &ChainSpec) -> BoxResult<LedgerStore> {
+        let allocations = merge_allocations(spec.allocations, spec.validators)
+            .into_iter()
+            .map(|(who, amount, voting)| Ok(Allocation { address: self.resolve(&who)?, amount, voting }))
             .collect::<BoxResult<Vec<_>>>()?;
         let genesis = Genesis {
-            chain_id: chain_id.to_string(),
-            allowed_schemes: allowed_schemes.to_vec(),
-            pow,
+            chain_id: spec.chain_id.to_string(),
+            allowed_schemes: spec.allowed_schemes.to_vec(),
+            pow: spec.pow,
+            finality: spec.finality,
             timestamp: now_secs(),
             allocations,
         };
         self.init_from_genesis(genesis)
+    }
+
+    /// Where `validator`'s vote journal for the chain with `genesis_id` lives.
+    fn journal_path(&self, genesis_id: &ql_ledger::BlockId, validator: &Address) -> PathBuf {
+        journal_path(&self.data_dir.join("validator"), genesis_id, validator)
+    }
+
+    /// Create the vote journal a validator needs before it can vote. Refuses
+    /// wallets that are not genesis validators.
+    pub fn init_journal(&self, wallet: &str) -> BoxResult<PathBuf> {
+        let address = self.wallet(wallet)?.address;
+        let ledger = self.open()?;
+        if ledger.ledger().validators().weight(&address) == 0 {
+            return Err(format!("'{wallet}' has no voting stake in this chain's genesis").into());
+        }
+        let gid = ledger.ledger().genesis_id();
+        let path = self.journal_path(&gid, &address);
+        VoteJournal::init(&path, gid, address)?;
+        Ok(path)
+    }
+
+    /// Unlock a validator's key and open (lock) its journal.
+    pub fn open_validator(&self, wallet: &str, password: &str) -> BoxResult<(ql_core::Keypair, VoteJournal)> {
+        let w = self.wallet(wallet)?;
+        let key = w.unlock(password)?;
+        let gid = self.open()?.ledger().genesis_id();
+        Ok((key, VoteJournal::open(&self.journal_path(&gid, &w.address), gid, w.address)?))
     }
 
     /// Create this node's ledger from a genesis (new, or obtained from a peer).
@@ -187,7 +211,7 @@ impl Node {
     ) -> BoxResult<(SignedTransfer, f64)> {
         let wallet = self.wallet(from)?;
         let kp = wallet.unlock(password)?;
-        let t = Transfer { chain_id: chain_id.to_string(), sender: wallet.address, recipient, amount, nonce };
+        let t = Transfer::new(chain_id, wallet.address, recipient, amount, nonce);
         let (signed, sign_ms) = timed(|| SignedTransfer::sign(t, &kp));
         Ok((signed?, sign_ms))
     }
@@ -242,8 +266,38 @@ pub fn parse_allocation(s: &str) -> Result<(String, u64), String> {
     Ok((who.to_string(), amount))
 }
 
-/// Create the milestone setup: alice (100) and bob (0), then alice sends bob 10,
-/// mined into block 1. One password protects both demo wallets.
+/// Everything `ql init` needs to create a genesis.
+pub struct ChainSpec<'a> {
+    pub chain_id: &'a str,
+    pub allocations: &'a [(String, u64)],
+    pub validators: &'a [(String, u64)],
+    pub allowed_schemes: &'a [Scheme],
+    pub pow: PowParams,
+    pub finality: FinalityParams,
+}
+
+/// Combine `--alloc` and `--validator` entries into (who, amount, voting).
+/// A validator's stake comes out of its allocation if it has one;
+/// otherwise the validator gets an allocation of exactly its stake.
+pub fn merge_allocations(allocations: &[(String, u64)], validators: &[(String, u64)]) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<(String, u64, u64)> = allocations.iter().map(|(w, a)| (w.clone(), *a, 0)).collect();
+    for (who, stake) in validators {
+        match out.iter_mut().find(|(w, _, _)| w == who) {
+            Some(entry) => entry.2 = *stake,
+            None => out.push((who.clone(), *stake, *stake)),
+        }
+    }
+    out
+}
+
+/// Demo chains: a checkpoint every 4 blocks, so finality shows up quickly.
+pub const DEMO_FINALITY: FinalityParams = FinalityParams { checkpoint_interval: 4 };
+/// Alice's genesis voting stake in the demo (on top of her 100 spendable).
+pub const DEMO_VOTING_STAKE: u64 = 50;
+
+/// Create the milestone setup: alice (100 spendable, plus voting stake as
+/// the only genesis validator) and bob (0), then alice sends bob 10, mined
+/// into block 1. One password protects both demo wallets.
 pub fn run_demo(node: &Node, scheme: Scheme, password: &str, pow: PowParams) -> BoxResult<Receipt> {
     if node.is_initialized() {
         return Err(format!("{} already exists; use a fresh --data dir", node.ledger_path().display()).into());
@@ -253,7 +307,16 @@ pub fn run_demo(node: &Node, scheme: Scheme, password: &str, pow: PowParams) -> 
             node.create_wallet(name, scheme, password)?;
         }
     }
-    node.init("ql-local", &[("alice".into(), 100), ("bob".into(), 0)], &Scheme::ALL, pow)?;
+    let allocations = [("alice".to_string(), 100 + DEMO_VOTING_STAKE), ("bob".to_string(), 0)];
+    let validators = [("alice".to_string(), DEMO_VOTING_STAKE)];
+    node.init(&ChainSpec {
+        chain_id: "ql-local",
+        allocations: &allocations,
+        validators: &validators,
+        allowed_schemes: &Scheme::ALL,
+        pow,
+        finality: DEMO_FINALITY,
+    })?;
     node.transfer("alice", password, "bob", 10, None)
 }
 
@@ -263,8 +326,8 @@ pub(crate) mod tests {
     use crate::keystore::TEST_PARAMS;
 
     pub const PW: &str = "password123";
-    /// Instant mining for tests.
-    pub const TEST_POW: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 16 };
+    /// Quick mining for tests (RandomX light mode: tens of hashes per second).
+    pub const TEST_POW: PowParams = PowParams { target_block_secs: 300, initial_difficulty: 2 };
 
     pub fn node(dir: &Path) -> Node {
         Node::new(dir).with_kdf(TEST_PARAMS)
@@ -322,6 +385,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn validators_take_stake_from_their_allocation() {
+        let merged = merge_allocations(&[("a".into(), 100), ("b".into(), 5)], &[("a".into(), 30), ("c".into(), 7)]);
+        assert_eq!(merged, vec![("a".into(), 100, 30), ("b".into(), 5, 0), ("c".into(), 7, 7)]);
+    }
+
+    #[test]
+    fn demo_alice_is_the_validator_and_journal_needs_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = demo(dir.path());
+        let store = n.open().unwrap();
+        let alice = n.wallet("alice").unwrap().address;
+        assert_eq!(store.ledger().validators().weight(&alice), DEMO_VOTING_STAKE);
+        assert_eq!(store.ledger().account(&alice).locked, DEMO_VOTING_STAKE);
+        drop(store);
+        assert!(n.open_validator("alice", PW).is_err(), "journal not initialized");
+        assert!(n.init_journal("bob").is_err(), "bob has no voting stake");
+        let path = n.init_journal("alice").unwrap();
+        assert!(path.exists());
+        assert!(n.init_journal("alice").is_err(), "only once");
+        let (_key, journal) = n.open_validator("alice", PW).unwrap();
+        assert!(n.open_validator("alice", PW).is_err(), "journal locked by the first user");
+        drop(journal);
+        assert!(n.open_validator("alice", "wrong").is_err());
+    }
+
+    #[test]
     fn lock_is_exclusive() {
         let dir = tempfile::tempdir().unwrap();
         let n = demo(dir.path());
@@ -339,7 +428,15 @@ pub(crate) mod tests {
         n.create_wallet("a", Scheme::SlhDsaSha2_128s, PW).unwrap();
         n.create_wallet("b", Scheme::MlDsa44, PW).unwrap();
         assert!(n.create_wallet("b", Scheme::MlDsa44, PW).is_err(), "no overwrite");
-        n.init("c", &[("a".into(), 10)], &[Scheme::MlDsa44], TEST_POW).unwrap();
+        n.init(&ChainSpec {
+            chain_id: "c",
+            allocations: &[("a".into(), 10)],
+            validators: &[],
+            allowed_schemes: &[Scheme::MlDsa44],
+            pow: TEST_POW,
+            finality: DEMO_FINALITY,
+        })
+        .unwrap();
         let err = n.transfer("a", PW, "b", 1, None).unwrap_err().to_string();
         assert!(err.contains("not allowed"), "{err}");
     }

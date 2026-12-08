@@ -27,6 +27,14 @@ service Node {
 
   // Fetch full transfers by id from the peer's mempool.
   rpc GetTransfers(GetTransfersRequest) returns (GetTransfersResponse);
+
+  // Fetch pending finality votes and slashing evidence by id.
+  rpc GetVotes(GetVotesRequest) returns (GetVotesResponse);
+  rpc GetEvidence(GetEvidenceRequest) returns (GetEvidenceResponse);
+
+  // Certificate proving the peer's finalized checkpoint: first one message
+  // per quorum link, then the block headers from height 1 in batches.
+  rpc GetFinality(GetFinalityRequest) returns (stream FinalityMessage);
 }
 
 message HandshakeRequest {
@@ -37,8 +45,13 @@ message HandshakeRequest {
   bytes tip_hash = 5;
   // gRPC URL where the caller accepts connections, e.g. https://10.0.0.5:9787
   string listen_addr = 6;
-  // Total difficulty of the caller's main chain, 16 bytes big-endian.
+  // Total difficulty of the caller's active chain, 16 bytes big-endian.
   bytes cumulative_work = 7;
+  // Highest justified checkpoint on the active chain, and the finalized boundary.
+  uint64 justified_height = 8;
+  bytes justified_id = 9;
+  uint64 finalized_height = 10;
+  bytes finalized_id = 11;
 }
 
 message HandshakeResponse {
@@ -49,6 +62,10 @@ message HandshakeResponse {
   bytes tip_hash = 5;
   string listen_addr = 6;
   bytes cumulative_work = 7;
+  uint64 justified_height = 8;
+  bytes justified_id = 9;
+  uint64 finalized_height = 10;
+  bytes finalized_id = 11;
 }
 
 message GetGenesisRequest {}
@@ -73,6 +90,12 @@ message AnnounceRequest {
   uint64 tip_height = 3;
   bytes tip_hash = 4;
   bytes cumulative_work = 5;
+  repeated bytes vote_ids = 6;
+  repeated bytes evidence_ids = 7;
+  uint64 justified_height = 8;
+  bytes justified_id = 9;
+  uint64 finalized_height = 10;
+  bytes finalized_id = 11;
 }
 
 message AnnounceResponse {}
@@ -83,4 +106,30 @@ message GetTransfersRequest {
 
 message GetTransfersResponse {
   repeated bytes transfer_json = 1;
+}
+
+message GetVotesRequest {
+  repeated bytes ids = 1;
+}
+
+message GetVotesResponse {
+  repeated bytes vote_json = 1;
+}
+
+message GetEvidenceRequest {
+  repeated bytes ids = 1;
+}
+
+message GetEvidenceResponse {
+  repeated bytes evidence_json = 1;
+}
+
+message GetFinalityRequest {}
+
+// Exactly one field is set per message.
+message FinalityMessage {
+  // One certificate link (source, target, votes) as JSON.
+  bytes link_json = 1;
+  // A JSON array of consecutive block headers.
+  bytes headers_json = 2;
 }

@@ -1,4 +1,5 @@
-//! Multi-node proof-of-work tests over real post-quantum TLS gRPC on localhost.
+//! Multi-node proof-of-work and finality tests over real post-quantum TLS
+//! gRPC on localhost.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -9,10 +10,15 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
 use ql_core::{Address, Keypair, Scheme, SignedTransfer, Transfer};
-use ql_ledger::{Allocation, Block, BlockHeader, Genesis, HEADER_VERSION, LedgerStore, PowParams, mine, transfers_root};
+use ql_ledger::finality::Vote;
+use ql_ledger::{
+    Allocation, Block, BlockHeader, BlockId, Checkpoint, FinalityParams, Genesis, LedgerError, LedgerStore, PowParams,
+    SignedVote, SlashEvidence,
+};
 use ql_node::core::{CoreConfig, NodeCore, Source, now_secs, work_to_bytes};
-use ql_node::mining::Miner;
-use ql_node::net::{NetConfig, Network, PROTOCOL_VERSION, fetch_genesis};
+use ql_node::mining::{Miner, MinerMode};
+use ql_node::net::{MAX_MESSAGE_BYTES, NetConfig, Network, PROTOCOL_VERSION, fetch_genesis};
+use ql_node::staking::{Staker, VoteJournal, journal_path};
 use ql_node::proto::node_server::{Node as NodeRpc, NodeServer};
 use ql_node::proto::*;
 use ql_node::tls::{NodeIdentity, incoming};
@@ -32,14 +38,44 @@ fn genesis(chain_id: &str) -> Genesis {
     Genesis {
         chain_id: chain_id.into(),
         allowed_schemes: Scheme::ALL.to_vec(),
-        pow: PowParams { target_block_secs: 1, initial_difficulty: 64 },
+        pow: PowParams { target_block_secs: 1, initial_difficulty: 4 },
+        finality: FinalityParams { checkpoint_interval: 2 },
         timestamp: 1_700_000_000, // fixed, so every node builds the same genesis
-        allocations: vec![Allocation { address: addr(1), amount: 1_000 }],
+        allocations: vec![Allocation::new(addr(1), 1_000)],
     }
 }
 
+/// The same with key 5 as the only genesis validator.
+fn validator_genesis() -> Genesis {
+    let mut g = genesis(CHAIN);
+    g.allocations.push(Allocation { address: addr(5), amount: 100, voting: 100 });
+    g
+}
+
+fn vote(n: &TestNode, source: Checkpoint, target: Checkpoint) -> SignedVote {
+    let v = Vote { genesis_id: n.core().genesis().id(), validator: addr(5), source, target };
+    SignedVote::sign(v, &kp(5)).unwrap()
+}
+
+/// Checkpoint at `height` on the node's active chain.
+fn cp(n: &TestNode, height: u64) -> Checkpoint {
+    n.core().with_state(|l, _| Checkpoint::new(height, l.block_at(height).map_or(l.genesis_id(), Block::id)))
+}
+
+/// Mine a block on `parent` (any stored block) with `votes`, submit it, return it.
+fn mine_on(n: &TestNode, parent: &BlockId, votes: Vec<SignedVote>, miner: u8, skew: u64) -> Block {
+    let block = n.core().with_state(|l, _| {
+        let ts = l.block(parent).map_or(l.genesis().timestamp, |b| b.header.timestamp) + 1 + skew;
+        let mut h = l.header_for(parent, addr(miner), ts, &[], &votes, &[]);
+        h.nonce = ql_ledger::mine(&h, &l.seed_after(parent), 0, u64::MAX).unwrap();
+        Block { header: h, transfers: vec![], votes, evidence: vec![] }
+    });
+    let _ = n.core().submit_block(block.clone(), Source::Local);
+    block
+}
+
 fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-    let tr = Transfer { chain_id: CHAIN.into(), sender: addr(from), recipient: addr(to), amount, nonce };
+    let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
     SignedTransfer::sign(tr, &kp(from)).unwrap()
 }
 
@@ -47,6 +83,7 @@ struct TestNode {
     net: Arc<Network>,
     addr: String,
     miner: Mutex<Option<Miner>>,
+    staker: Mutex<Option<Staker>>,
     _dir: tempfile::TempDir,
 }
 
@@ -56,7 +93,7 @@ impl TestNode {
     }
 
     fn start_mining(&self, miner: u8) {
-        *self.miner.lock().unwrap() = Some(Miner::start(self.core().clone(), addr(miner), 1));
+        *self.miner.lock().unwrap() = Some(Miner::start(self.core().clone(), addr(miner), 1, MinerMode::Light));
     }
 
     fn stop_mining(&self) {
@@ -65,11 +102,23 @@ impl TestNode {
         }
     }
 
+    /// Run validator key 5 on this node with a fresh journal.
+    fn start_staking(&self) {
+        let gid = self.core().genesis().id();
+        let path = journal_path(self._dir.path(), &gid, &addr(5));
+        VoteJournal::init(&path, gid, addr(5)).unwrap();
+        let journal = VoteJournal::open(&path, gid, addr(5)).unwrap();
+        *self.staker.lock().unwrap() = Some(Staker::start(self.core().clone(), kp(5), journal));
+    }
+
+    fn finalized(&self) -> u64 {
+        self.core().tip().finalized.height
+    }
+
     /// Mine exactly one block on this node's tip.
     fn mine_one(&self, miner: u8) {
-        let (mut header, transfers) = self.core().block_template(addr(miner)).unwrap();
-        header.nonce = mine(&header, 0, u64::MAX).unwrap();
-        self.core().submit_block(Block { header, transfers }, Source::Local).unwrap();
+        let block = self.core().block_template(addr(miner)).unwrap().solve();
+        self.core().submit_block(block, Source::Local).unwrap();
     }
 
     fn height(&self) -> u64 {
@@ -80,6 +129,9 @@ impl TestNode {
 impl Drop for TestNode {
     fn drop(&mut self) {
         self.stop_mining();
+        if let Some(s) = self.staker.lock().unwrap().take() {
+            s.stop();
+        }
     }
 }
 
@@ -95,7 +147,7 @@ async fn start(genesis: Genesis, peers: &[&str]) -> TestNode {
     let net = Network::new(core, cfg).unwrap();
     net.add_bootstrap(&peers.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     tokio::spawn(net.clone().run(listener));
-    TestNode { net, addr, miner: Mutex::new(None), _dir: dir }
+    TestNode { net, addr, miner: Mutex::new(None), staker: Mutex::new(None), _dir: dir }
 }
 
 /// Poll `cond` until it holds or `secs` elapse.
@@ -222,6 +274,10 @@ impl NodeRpc for Malicious {
             tip_hash: vec![0; 64],
             listen_addr: String::new(),
             cumulative_work: work_to_bytes(u128::MAX),
+            justified_height: 0,
+            justified_id: self.genesis.hash(),
+            finalized_height: 0,
+            finalized_id: self.genesis.hash(),
         }))
     }
     async fn get_genesis(&self, _: Request<GetGenesisRequest>) -> Result<Response<GenesisResponse>, Status> {
@@ -229,18 +285,10 @@ impl NodeRpc for Malicious {
     }
     type GetBlocksStream = BlockStream;
     async fn get_blocks(&self, _: Request<GetBlocksRequest>) -> Result<Response<BlockStream>, Status> {
-        let header = BlockHeader {
-            version: HEADER_VERSION,
-            height: 1,
-            prev_id: self.genesis.hash(),
-            timestamp: now_secs(),
-            difficulty: u64::MAX, // claims huge work without doing it
-            miner: addr(66),
-            reward: 1,
-            transfers_root: transfers_root(&[]),
-            nonce: 0,
-        };
-        let msg = BlockMessage { block_json: serde_json::to_vec(&Block { header, transfers: vec![] }).unwrap() };
+        let ledger = ql_ledger::Ledger::new(self.genesis.clone()).unwrap();
+        let mut header: BlockHeader = ledger.header_for(&ledger.genesis_id(), addr(66), now_secs(), &[], &[], &[]);
+        header.difficulty = u64::MAX; // claims huge work without doing it
+        let msg = BlockMessage { block_json: serde_json::to_vec(&Block::new(header, vec![])).unwrap() };
         Ok(Response::new(Box::pin(tokio_stream::iter(vec![Ok(msg)]))))
     }
     async fn announce(&self, _: Request<AnnounceRequest>) -> Result<Response<AnnounceResponse>, Status> {
@@ -248,6 +296,16 @@ impl NodeRpc for Malicious {
     }
     async fn get_transfers(&self, _: Request<GetTransfersRequest>) -> Result<Response<GetTransfersResponse>, Status> {
         Ok(Response::new(GetTransfersResponse { transfer_json: vec![] }))
+    }
+    async fn get_votes(&self, _: Request<GetVotesRequest>) -> Result<Response<GetVotesResponse>, Status> {
+        Ok(Response::new(GetVotesResponse { vote_json: vec![] }))
+    }
+    async fn get_evidence(&self, _: Request<GetEvidenceRequest>) -> Result<Response<GetEvidenceResponse>, Status> {
+        Ok(Response::new(GetEvidenceResponse { evidence_json: vec![] }))
+    }
+    type GetFinalityStream = Pin<Box<dyn Stream<Item = Result<FinalityMessage, Status>> + Send>>;
+    async fn get_finality(&self, _: Request<GetFinalityRequest>) -> Result<Response<Self::GetFinalityStream>, Status> {
+        Err(Status::unimplemented(""))
     }
 }
 
@@ -284,4 +342,107 @@ async fn pinned_peer_must_present_the_pinned_node_id() {
     let peer = b.net.peers().into_iter().find(|p| p.addr == a.addr).unwrap();
     assert_eq!(peer.node_id, a.net.node_id());
     wait_until(10, "a connected back to b", || a.net.peers().iter().any(|p| p.node_id == b.net.node_id())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn validator_votes_relay_to_the_miner_and_finality_reaches_every_node() {
+    let g = validator_genesis();
+    let a = start(g.clone(), &[]).await;
+    let b = start(g, &[&a.addr]).await;
+    wait_until(10, "b connected to a", || b.net.peers().iter().any(|p| p.addr == a.addr)).await;
+    // The validator runs on B, which does not mine; its votes reach A by gossip.
+    b.start_staking();
+    a.start_mining(9);
+    wait_until(90, "checkpoint 4 finalized on both nodes", || a.finalized() >= 4 && b.finalized() >= 4).await;
+    a.stop_mining();
+    wait_until(10, "same tip", || same_tip(&[&a, &b])).await;
+    let carried = a.core().with_state(|l, _| l.blocks().iter().map(|b| b.votes.len()).sum::<usize>());
+    assert!(carried >= 3, "votes were mined into blocks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_on_a_heavier_branch_adopts_the_better_justified_branch_through_sync() {
+    let g = validator_genesis();
+    let a = start(g.clone(), &[]).await;
+    let b = start(g, &[]).await;
+    // A: two blocks, then a block carrying the vote that justifies checkpoint 2.
+    a.mine_one(9);
+    a.mine_one(9);
+    let v = vote(&a, cp(&a, 0), cp(&a, 2));
+    mine_on(&a, &a.core().tip().id, vec![v], 9, 0);
+    assert_eq!(a.core().tip().justified.height, 2);
+    // B: more work, no votes.
+    while b.core().tip().cumulative_work <= a.core().tip().cumulative_work || b.height() < 5 {
+        b.mine_one(8);
+    }
+    let winner = a.core().tip();
+    b.net.connect(&a.addr).await.unwrap();
+    wait_until(15, "B adopts A's lighter, justified chain", || b.core().tip() == winner).await;
+    assert_eq!(a.core().tip(), winner, "A keeps its chain");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_joiner_recovers_the_finalized_checkpoint_after_its_votes_were_orphaned() {
+    let g = validator_genesis();
+    let a = start(g.clone(), &[]).await;
+    // Finalize checkpoint 2: votes 0 -> 2 (block 3) and 2 -> 4 (block 5).
+    a.mine_one(9);
+    a.mine_one(9);
+    let v = vote(&a, cp(&a, 0), cp(&a, 2));
+    mine_on(&a, &a.core().tip().id, vec![v], 9, 0);
+    a.mine_one(9);
+    let v = vote(&a, cp(&a, 2), cp(&a, 4));
+    mine_on(&a, &a.core().tip().id, vec![v], 9, 0);
+    assert_eq!(a.finalized(), 2);
+    // A better-justified branch from block 4 orphans block 5 and its vote.
+    let mut parent = cp(&a, 4).id;
+    for i in 0..3 {
+        let votes = if i == 2 {
+            let target = Checkpoint::new(6, parent);
+            vec![vote(&a, cp(&a, 2), target)]
+        } else {
+            vec![]
+        };
+        parent = mine_on(&a, &parent, votes, 7, 1).id();
+    }
+    assert_eq!(a.core().tip().id, parent, "side branch active");
+    assert_eq!(a.core().with_state(|l, _| l.finality().finalized.height), 0, "its own votes finalize nothing");
+    assert_eq!(a.finalized(), 2, "A's boundary stays");
+
+    let d = start(g, &[&a.addr]).await;
+    wait_until(15, "late joiner synced", || d.core().tip().id == a.core().tip().id).await;
+    wait_until(15, "late joiner has A's finalized checkpoint", || d.core().tip().finalized == a.core().tip().finalized).await;
+    // And refuses a branch that crosses it.
+    let fork_parent = cp(&a, 1).id;
+    let crossing = a.core().with_state(|l, _| {
+        let ts = l.block(&fork_parent).unwrap().header.timestamp + 9;
+        let mut h = l.header_for(&fork_parent, addr(3), ts, &[], &[], &[]);
+        h.nonce = ql_ledger::mine(&h, &l.seed_after(&fork_parent), 0, u64::MAX).unwrap();
+        Block::new(h, vec![])
+    });
+    assert_eq!(d.core().submit_block(crossing, Source::Local), Err(LedgerError::ConflictsWithFinalized));
+}
+
+#[test]
+fn worst_case_block_fits_the_message_limit() {
+    // Largest signatures (SLH-DSA) everywhere, at every per-block limit.
+    let slh = Scheme::SlhDsaSha2_128s;
+    let (k1, k2) = (slh.keypair_from_seed(vec![1; slh.seed_len()]).unwrap(), slh.keypair_from_seed(vec![2; slh.seed_len()]).unwrap());
+    let st = SignedTransfer::sign(Transfer::new(CHAIN, Address::of(&k1), Address::of(&k2), u64::MAX, u64::MAX), &k1).unwrap();
+    let c = |h: u64| Checkpoint::new(h, [0xab; 64]);
+    let v = |s: u64, t: u64| {
+        SignedVote::sign(Vote { genesis_id: [0xcd; 64], validator: Address::of(&k1), source: c(s), target: c(t) }, &k1).unwrap()
+    };
+    let ev = SlashEvidence::new(v(0, 24), v(12, 24)).unwrap();
+    let g = genesis(CHAIN);
+    let ledger = ql_ledger::Ledger::new(g).unwrap();
+    let header = ledger.header_for(&ledger.genesis_id(), Address::of(&k1), u64::MAX, &[], &[], &[]);
+    let block = Block {
+        header,
+        transfers: vec![st; ql_ledger::MAX_BLOCK_TRANSFERS],
+        votes: vec![v(u64::MAX - 1, u64::MAX); ql_ledger::MAX_BLOCK_VOTES],
+        evidence: vec![ev; ql_ledger::MAX_BLOCK_EVIDENCE],
+    };
+    let bytes = serde_json::to_vec(&block).unwrap().len();
+    assert!(bytes + 1024 < MAX_MESSAGE_BYTES, "worst-case block is {bytes} bytes");
 }

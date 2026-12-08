@@ -25,13 +25,7 @@ pub fn bench_scheme(scheme: Scheme, iterations: u32) -> BoxResult<BenchResult> {
     let iterations = iterations.max(1);
     let from = scheme.generate()?;
     let to = scheme.generate()?;
-    let base = Transfer {
-        chain_id: "ql-bench".into(),
-        sender: Address::of(&from),
-        recipient: Address::of(&to),
-        amount: 10,
-        nonce: 0,
-    };
+    let base = Transfer::new("ql-bench", Address::of(&from), Address::of(&to), 10, 0);
 
     let mut signed = Vec::with_capacity(iterations as usize);
     let start = Instant::now();

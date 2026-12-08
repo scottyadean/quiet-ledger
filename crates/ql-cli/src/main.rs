@@ -12,27 +12,47 @@ mod web;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use ql_core::Scheme;
 use ql_core::supply::UNITS_PER_COIN;
-use ql_ledger::PowParams;
+use ql_ledger::{FinalityParams, PowParams};
 use ql_node::core::CoreConfig;
+use ql_node::mining::MinerMode;
 use ql_node::net::{NetConfig, fetch_genesis};
 
-use crate::node::{Node, Receipt, parse_allocation, run_demo};
+use crate::node::{ChainSpec, Node, Receipt, parse_allocation, run_demo};
 use crate::password::{WALLET_ENV, read_password};
 use crate::service::{Service, SubmitReceipt};
 
 pub type BoxResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Demo chains start easy so `ql demo` mines its first block in well under a second.
-const DEMO_INITIAL_DIFFICULTY: u64 = 1 << 20;
+/// Demo chains start easy so `ql demo` mines its first block in about a
+/// second with RandomX in light mode (tens of hashes per second).
+const DEMO_INITIAL_DIFFICULTY: u64 = 32;
+
+/// RandomX mode for `ql serve --mine`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MineMode {
+    /// 256 MiB cache: starts at once, tens of hashes per second per thread
+    Light,
+    /// 2 GiB dataset built in the background (about 30 s): about 10x faster per thread
+    Fast,
+}
+
+impl From<MineMode> for MinerMode {
+    fn from(m: MineMode) -> Self {
+        match m {
+            MineMode::Light => MinerMode::Light,
+            MineMode::Fast => MinerMode::Fast,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
     name = "ql",
-    about = "Quiet Ledger: post-quantum proof-of-work coin (wallet, node, miner)",
+    about = "Quiet Ledger: post-quantum proof-of-work coin with checkpoint finality (wallet, node, miner, validator)",
     after_help = "Wallet passwords are prompted for, or read from QL_PASSWORD."
 )]
 struct Cli {
@@ -58,6 +78,14 @@ enum Cmd {
         /// Leave out for a fair launch where every coin is mined.
         #[arg(long = "alloc", value_parser = parse_allocation)]
         allocs: Vec<(String, u64)>,
+        /// Genesis validator: NAME=AMOUNT of voting stake, repeatable. Taken out of
+        /// that wallet's --alloc if it has one, otherwise allocated in addition.
+        /// Locked and slashable for this protocol version.
+        #[arg(long = "validator", value_parser = parse_allocation)]
+        validators: Vec<(String, u64)>,
+        /// Blocks between finality checkpoints
+        #[arg(long, default_value_t = FinalityParams::MAINNET.checkpoint_interval)]
+        checkpoint_interval: u64,
         /// Signature schemes transfers may use (repeatable). Default: all.
         #[arg(long = "allow")]
         allow: Vec<Scheme>,
@@ -109,6 +137,14 @@ enum Cmd {
     Demo {
         #[arg(long, default_value = "slh")]
         scheme: Scheme,
+        /// Target seconds between blocks (use a small value to watch finality quickly)
+        #[arg(long, default_value_t = PowParams::MAINNET.target_block_secs)]
+        block_secs: u64,
+    },
+    /// Genesis validator tools
+    Validator {
+        #[command(subcommand)]
+        cmd: ValidatorCmd,
     },
     /// Run a node: mempool, gRPC peer sync and gossip over post-quantum TLS,
     /// the local web UI, and optionally a miner
@@ -135,6 +171,23 @@ enum Cmd {
         /// CPU threads for mining
         #[arg(long, default_value_t = 1)]
         mine_threads: usize,
+        /// RandomX mode for mining
+        #[arg(long, value_enum, default_value = "light")]
+        mine_mode: MineMode,
+        /// Vote on finality checkpoints with this genesis validator wallet
+        /// (run `ql validator init-journal` first)
+        #[arg(long)]
+        stake: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ValidatorCmd {
+    /// Create the vote journal a validator needs before its first vote. Keep
+    /// it with the key, and never run the same key on two nodes.
+    InitJournal {
+        #[arg(long)]
+        wallet: String,
     },
 }
 
@@ -215,10 +268,16 @@ fn run(cli: Cli) -> BoxResult<()> {
                 println!("{:<10} {:<18} {}", w.name, w.scheme.name(), w.address);
             }
         }
-        Cmd::Init { chain_id, allocs, allow, block_secs, initial_difficulty } => {
+        Cmd::Init { chain_id, allocs, validators, checkpoint_interval, allow, block_secs, initial_difficulty } => {
             let allow = if allow.is_empty() { Scheme::ALL.to_vec() } else { allow };
-            let pow = PowParams { target_block_secs: block_secs, initial_difficulty };
-            let store = node.init(&chain_id, &allocs, &allow, pow)?;
+            let store = node.init(&ChainSpec {
+                chain_id: &chain_id,
+                allocations: &allocs,
+                validators: &validators,
+                allowed_schemes: &allow,
+                pow: PowParams { target_block_secs: block_secs, initial_difficulty },
+                finality: FinalityParams { checkpoint_interval },
+            })?;
             println!("created {} with genesis hash {}", store.path().display(), hex::encode(store.ledger().genesis().hash()));
         }
         Cmd::Transfer { from, to, amount, node: Some(url), .. } => {
@@ -234,19 +293,35 @@ fn run(cli: Cli) -> BoxResult<()> {
         Cmd::Balances => print_balances(&node)?,
         Cmd::Chain => println!("{}", serde_json::to_string_pretty(&node.snapshot()?.blocks)?),
         Cmd::Bench { iterations } => bench::print_table(&bench::bench_all(iterations)?),
-        Cmd::Demo { scheme } => {
+        Cmd::Demo { scheme, block_secs } => {
             let pw = read_password(WALLET_ENV, "New password for demo wallets", true)?;
-            let pow = PowParams { initial_difficulty: DEMO_INITIAL_DIFFICULTY, ..PowParams::MAINNET };
+            let pow = PowParams { target_block_secs: block_secs, initial_difficulty: DEMO_INITIAL_DIFFICULTY };
             print_receipt(&run_demo(&node, scheme, &pw, pow)?);
             print_balances(&node)?;
+            println!("alice is the genesis validator; next: ql validator init-journal --wallet alice");
         }
-        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, mine, mine_threads } => {
+        Cmd::Validator { cmd: ValidatorCmd::InitJournal { wallet } } => {
+            let path = node.init_journal(&wallet)?;
+            println!("vote journal created at {}
+keep it with the key; start voting with: ql serve --stake {wallet}", path.display());
+        }
+        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, mine, mine_threads, mine_mode, stake } => {
             let miner = mine.map(|who| node.resolve(&who)).transpose()?;
+            let validator = match &stake {
+                Some(w) => {
+                    let pw = read_password(WALLET_ENV, &format!("Password for validator '{w}'"), false)?;
+                    Some(node.open_validator(w, &pw)?)
+                }
+                None => None,
+            };
             let public = public_addr.unwrap_or_else(|| format!("https://127.0.0.1:{p2p_port}"));
             let identity = Arc::new(node.node_identity()?);
             let svc = Service::start(node, CoreConfig::DEFAULT, NetConfig::new(public, identity))?;
             if let Some(to) = miner {
-                svc.start_mining(to, mine_threads);
+                svc.start_mining(to, mine_threads, mine_mode.into());
+            }
+            if let Some((key, journal)) = validator {
+                svc.start_staking(key, journal);
             }
             tokio::runtime::Runtime::new()?.block_on(run_node(svc, port, &p2p_bind, p2p_port, &peers))?;
         }

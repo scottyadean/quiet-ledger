@@ -1,9 +1,15 @@
 //! Peer-to-peer networking over gRPC: handshake, block sync, and gossip.
 //!
 //! Gossip is announce-then-fetch: a node sends peers only the 64-byte ids of
-//! new transfers plus its tip; a peer fetches the transfers it has not seen
-//! and syncs blocks if it is behind. Each item is forwarded once, to every
-//! peer except the one it came from.
+//! new transfers, finality votes and slashing evidence plus its chain status;
+//! a peer fetches what it has not seen and syncs blocks if the sender's chain
+//! ranks higher. Each item is forwarded once, to every peer except the one it
+//! came from.
+//!
+//! Ranking follows the ledger's fork choice: highest justified checkpoint,
+//! then most work. A peer whose finalized checkpoint is above ours first
+//! sends a finality certificate, so a node can adopt the boundary even when
+//! the blocks that carried the votes were orphaned.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -17,24 +23,31 @@ use tokio_stream::Stream;
 use tonic::transport::{Channel, Server};
 use tonic::{Request, Response, Status};
 
-use ql_ledger::{Block, LedgerError};
+use ql_ledger::{Block, FinalityCertificate, FinalityError, LedgerError, SignedVote, SlashEvidence};
+use ql_ledger::finality::CertLink;
 use ql_core::SignedTransfer;
 
 use crate::core::{Event, NodeCore, Source, work_from_bytes, work_to_bytes};
 use crate::proto::node_client::NodeClient;
 use crate::proto::node_server::{Node as NodeRpc, NodeServer};
 use crate::proto::{
-    AnnounceRequest, AnnounceResponse, BlockMessage, GenesisResponse, GetBlocksRequest, GetGenesisRequest,
-    GetTransfersRequest, GetTransfersResponse, HandshakeRequest, HandshakeResponse,
+    AnnounceRequest, AnnounceResponse, BlockMessage, FinalityMessage, GenesisResponse, GetBlocksRequest,
+    GetEvidenceRequest, GetEvidenceResponse, GetFinalityRequest, GetGenesisRequest, GetTransfersRequest,
+    GetTransfersResponse, GetVotesRequest, GetVotesResponse, HandshakeRequest, HandshakeResponse,
 };
 use crate::seen::Id;
 use crate::tls::{NodeIdentity, PeerIdentity, connect_channel, incoming, normalize_addr, parse_peer};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: finality votes, evidence and certificates; chain status carries
+/// justified and finalized checkpoints.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Largest gRPC message accepted or sent. A 256-transfer SLH-DSA block is ~2 MB.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ANNOUNCE_IDS: usize = 1024;
 pub const MAX_GET_TRANSFERS: usize = 512;
+pub const MAX_GET_VOTES: usize = 512;
+/// Block headers per certificate message.
+pub const CERT_HEADERS_PER_MESSAGE: usize = 2_000;
 pub const MAX_GET_BLOCKS: u32 = 100;
 /// Most block ids accepted in a sync locator.
 pub const MAX_LOCATOR_IDS: usize = 64;
@@ -78,15 +91,38 @@ pub struct PeerInfo {
     pub node_id: String,
     pub height: u64,
     pub cumulative_work: u128,
+    pub justified_height: u64,
+    pub finalized_height: u64,
     pub strikes: u32,
 }
 
 struct Peer {
     client: NodeClient<Channel>,
     node_id: String,
-    height: u64,
-    work: u128,
+    status: PeerStatus,
     strikes: u32,
+}
+
+/// A peer's chain as it last reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub height: u64,
+    pub work: u128,
+    pub justified_height: u64,
+    pub finalized_height: u64,
+}
+
+impl PeerStatus {
+    /// Fork-choice rank: justified height, then work.
+    pub fn rank(&self) -> (u64, u128) {
+        (self.justified_height, self.work)
+    }
+}
+
+/// True if a peer reporting `peer` has something we should fetch: a
+/// better-ranked chain or a higher finalized checkpoint.
+pub fn peer_is_ahead(peer: &PeerStatus, our_rank: (u64, u128), our_finalized: u64) -> bool {
+    peer.rank() > our_rank || peer.finalized_height > our_finalized
 }
 
 pub struct Network {
@@ -120,11 +156,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Should this transfer error count against the peer that sent it? Invalid
-/// signatures or keys are provable misbehaviour; nonce or balance failures can
-/// happen honestly when two nodes see transfers in a different order.
+/// Should this transfer, vote or evidence error count against the peer that
+/// sent it? Invalid signatures or keys are provable misbehaviour; nonce,
+/// balance, stale or not-yet-justified failures can happen honestly when two
+/// nodes see things in a different order or follow different branches.
 pub fn is_misbehaviour(e: &LedgerError) -> bool {
-    matches!(e, LedgerError::Transfer(_) | LedgerError::WrongChain { .. } | LedgerError::SchemeNotAllowed(_))
+    match e {
+        LedgerError::Transfer(_) | LedgerError::WrongChain { .. } | LedgerError::SchemeNotAllowed(_) => true,
+        LedgerError::StakingDisabled => true,
+        LedgerError::Finality(f) => matches!(
+            f,
+            FinalityError::Signature(_)
+                | FinalityError::WrongGenesis
+                | FinalityError::SchemeNotAllowed(_)
+                | FinalityError::BadLink
+                | FinalityError::NotValidator
+                | FinalityError::NotConflicting
+                | FinalityError::BadCertificate(_)
+        ),
+        _ => false,
+    }
 }
 
 /// Should this block error count against the peer? A block we already have,
@@ -133,7 +184,14 @@ pub fn is_misbehaviour(e: &LedgerError) -> bool {
 pub fn is_block_misbehaviour(e: &LedgerError) -> bool {
     !matches!(
         e,
-        LedgerError::DuplicateBlock | LedgerError::UnknownParent | LedgerError::TimestampInFuture | LedgerError::Io(_)
+        LedgerError::DuplicateBlock
+            | LedgerError::UnknownParent
+            | LedgerError::TimestampInFuture
+            | LedgerError::Io(_)
+            | LedgerError::ConflictsWithFinalized
+            | LedgerError::FinalityConflict(_)
+            | LedgerError::Halted(_)
+            | LedgerError::NeedsRecovery(_)
     )
 }
 
@@ -176,8 +234,10 @@ impl Network {
             .map(|(a, p)| PeerInfo {
                 addr: a.clone(),
                 node_id: p.node_id.clone(),
-                height: p.height,
-                cumulative_work: p.work,
+                height: p.status.height,
+                cumulative_work: p.status.work,
+                justified_height: p.status.justified_height,
+                finalized_height: p.status.finalized_height,
                 strikes: p.strikes,
             })
             .collect();
@@ -200,29 +260,39 @@ impl Network {
             tip_hash: tip.id.to_vec(),
             listen_addr: self.config.listen_addr.clone(),
             cumulative_work: work_to_bytes(tip.cumulative_work),
+            justified_height: tip.justified.height,
+            justified_id: tip.justified.id.to_vec(),
+            finalized_height: tip.finalized.height,
+            finalized_id: tip.finalized.id.to_vec(),
         }
     }
 
-    /// Announce of `ids` plus our current tip.
-    fn announce_request(&self, transfer_ids: Vec<Vec<u8>>) -> AnnounceRequest {
+    /// Announce of ids plus our current chain status.
+    fn announce_request(&self, ids: GossipIds) -> AnnounceRequest {
         let tip = self.core.tip();
         AnnounceRequest {
             from_addr: self.config.listen_addr.clone(),
-            transfer_ids,
+            transfer_ids: ids.transfers,
+            vote_ids: ids.votes,
+            evidence_ids: ids.evidence,
             tip_height: tip.height,
             tip_hash: tip.id.to_vec(),
             cumulative_work: work_to_bytes(tip.cumulative_work),
+            justified_height: tip.justified.height,
+            justified_id: tip.justified.id.to_vec(),
+            finalized_height: tip.finalized.height,
+            finalized_id: tip.finalized.id.to_vec(),
         }
     }
 
-    /// Record a peer's reported tip; true if it has more work than our chain.
-    fn note_peer_tip(&self, addr: &str, height: u64, work: u128) -> bool {
-        if let Some(p) = lock(&self.peers).get_mut(addr)
-            && work >= p.work {
-                p.height = height;
-                p.work = work;
-            }
-        work > self.core.tip().cumulative_work
+    /// Record a peer's reported status; true if it has something to fetch
+    /// (a better-ranked chain or a higher finalized checkpoint).
+    fn note_peer_tip(&self, addr: &str, status: PeerStatus) -> bool {
+        if let Some(p) = lock(&self.peers).get_mut(addr) {
+            p.status = status;
+        }
+        let tip = self.core.tip();
+        peer_is_ahead(&status, tip.rank(), tip.finalized.height)
     }
 
     /// Refuse peers on another protocol version, chain or genesis.
@@ -287,15 +357,18 @@ impl Network {
         self.check_identity(resp.protocol_version, &resp.chain_id, &resp.genesis_hash)
             .map_err(|e| format!("refusing {addr}: {e}"))?;
 
-        let work = work_from_bytes(&resp.cumulative_work);
-        let ahead = work > self.core.tip().cumulative_work;
+        let status = PeerStatus {
+            height: resp.height,
+            work: work_from_bytes(&resp.cumulative_work),
+            justified_height: resp.justified_height,
+            finalized_height: resp.finalized_height,
+        };
+        let tip = self.core.tip();
+        let ahead = peer_is_ahead(&status, tip.rank(), tip.finalized.height);
         if lock(&self.peers).contains_key(&addr) {
             return Ok(());
         }
-        lock(&self.peers).insert(
-            addr.clone(),
-            Peer { client: client.clone(), node_id: node_id.clone(), height: resp.height, work, strikes: 0 },
-        );
+        lock(&self.peers).insert(addr.clone(), Peer { client: client.clone(), node_id: node_id.clone(), status, strikes: 0 });
         println!("peer connected: {addr} node {}... (height {})", &node_id[..16], resp.height);
         // Gossip only announces transfers as they arrive, so offer a new peer
         // everything already pending; it fetches only what it has not seen.
@@ -340,11 +413,53 @@ impl Network {
         }
     }
 
-    /// Download the peer's main chain after the point where it diverges from
-    /// ours (found with a block locator) and add each block. If the peer's
-    /// branch has more work, our main chain reorganizes onto it.
+    /// Fetch and verify the peer's finality certificate, raising our
+    /// boundary if it is higher. Returns true if the boundary rose.
+    pub async fn fetch_certificate(self: &Arc<Self>, addr: &str) -> Result<bool, String> {
+        let mut client = self.client(addr).ok_or_else(|| format!("{addr} is not a peer"))?;
+        let mut stream =
+            client.get_finality(GetFinalityRequest {}).await.map_err(|e| e.message().to_string())?.into_inner();
+        let mut cert = FinalityCertificate { links: Vec::new(), headers: Vec::new() };
+        while let Some(msg) = stream.message().await.map_err(|e| e.message().to_string())? {
+            let parsed = if !msg.link_json.is_empty() {
+                serde_json::from_slice::<CertLink>(&msg.link_json).map(|l| cert.links.push(l))
+            } else {
+                serde_json::from_slice::<Vec<ql_ledger::BlockHeader>>(&msg.headers_json).map(|h| cert.headers.extend(h))
+            };
+            if let Err(e) = parsed {
+                self.strike(addr, &format!("undecodable certificate: {e}"));
+                return Err("peer sent an undecodable certificate".into());
+            }
+        }
+        let core = self.core.clone();
+        let result = tokio::task::spawn_blocking(move || core.apply_certificate(cert)).await.map_err(|e| e.to_string())?;
+        match result {
+            Ok(raised) => Ok(raised),
+            Err(e @ LedgerError::FinalityConflict(_)) => {
+                eprintln!("FINALITY CONFLICT with {addr}: {e}. This node has stopped following new blocks.");
+                Err(e.to_string())
+            }
+            Err(e) => {
+                if is_misbehaviour(&e) {
+                    self.strike(addr, &format!("invalid certificate: {e}"));
+                }
+                Err(format!("certificate rejected: {e}"))
+            }
+        }
+    }
+
+    /// Catch up with a peer: first its finality certificate if its finalized
+    /// checkpoint is above ours, then its active chain after the point where
+    /// it diverges from ours (found with a block locator). The ledger's fork
+    /// choice decides whether we switch to it.
     pub async fn sync_from(self: &Arc<Self>, addr: &str) -> Result<usize, String> {
         let _guard = self.sync_lock.lock().await;
+        let peer_finalized = lock(&self.peers).get(addr).map_or(0, |p| p.status.finalized_height);
+        if peer_finalized > self.core.tip().finalized.height
+            && let Ok(true) = self.fetch_certificate(addr).await
+        {
+            println!("finalized checkpoint raised to #{} from {addr}'s certificate", self.core.tip().finalized.height);
+        }
         let mut client = self.client(addr).ok_or_else(|| format!("{addr} is not a peer"))?;
         let mut applied = 0;
         loop {
@@ -404,20 +519,36 @@ impl Network {
         if node_id != caller_id {
             return;
         }
-        let ahead = self.note_peer_tip(&from, req.tip_height, work_from_bytes(&req.cumulative_work));
+        let status = PeerStatus {
+            height: req.tip_height,
+            work: work_from_bytes(&req.cumulative_work),
+            justified_height: req.justified_height,
+            finalized_height: req.finalized_height,
+        };
+        let ahead = self.note_peer_tip(&from, status);
 
-        let wanted: Vec<Id> = req
-            .transfer_ids
-            .iter()
-            .filter_map(|b| to_id(b))
-            .filter(|id| !self.core.has_seen(id))
-            .take(MAX_GET_TRANSFERS)
-            .collect();
+        let wanted = self.unseen(&req.transfer_ids, MAX_GET_TRANSFERS);
         if !wanted.is_empty() {
             let ids = wanted.iter().map(|i| i.to_vec()).collect();
             match client.get_transfers(GetTransfersRequest { ids }).await {
-                Ok(resp) => self.admit_fetched(&from, &wanted, resp.into_inner().transfer_json).await,
+                Ok(resp) => self.admit_fetched(&from, &wanted, resp.into_inner().transfer_json, Kind::Transfer).await,
                 Err(e) => eprintln!("fetching transfers from {from} failed: {}", e.message()),
+            }
+        }
+        let wanted = self.unseen(&req.vote_ids, MAX_GET_VOTES);
+        if !wanted.is_empty() {
+            let ids = wanted.iter().map(|i| i.to_vec()).collect();
+            match client.get_votes(GetVotesRequest { ids }).await {
+                Ok(resp) => self.admit_fetched(&from, &wanted, resp.into_inner().vote_json, Kind::Vote).await,
+                Err(e) => eprintln!("fetching votes from {from} failed: {}", e.message()),
+            }
+        }
+        let wanted = self.unseen(&req.evidence_ids, MAX_GET_VOTES);
+        if !wanted.is_empty() {
+            let ids = wanted.iter().map(|i| i.to_vec()).collect();
+            match client.get_evidence(GetEvidenceRequest { ids }).await {
+                Ok(resp) => self.admit_fetched(&from, &wanted, resp.into_inner().evidence_json, Kind::Evidence).await,
+                Err(e) => eprintln!("fetching evidence from {from} failed: {}", e.message()),
             }
         }
 
@@ -426,7 +557,12 @@ impl Network {
         }
     }
 
-    async fn admit_fetched(self: &Arc<Self>, from: &str, wanted: &[Id], jsons: Vec<Vec<u8>>) {
+    /// Announced ids we have not seen, at most `max`.
+    fn unseen(&self, ids: &[Vec<u8>], max: usize) -> Vec<Id> {
+        ids.iter().filter_map(|b| to_id(b)).filter(|id| !self.core.has_seen(id)).take(max).collect()
+    }
+
+    async fn admit_fetched(self: &Arc<Self>, from: &str, wanted: &[Id], jsons: Vec<Vec<u8>>, kind: Kind) {
         let core = self.core.clone();
         let wanted = wanted.to_vec();
         let source = Source::Peer(from.to_string());
@@ -434,21 +570,20 @@ impl Network {
         let faults = tokio::task::spawn_blocking(move || {
             let mut faults = Vec::new();
             for json in jsons {
-                let st: SignedTransfer = match serde_json::from_slice(&json) {
-                    Ok(st) => st,
-                    Err(e) => {
-                        faults.push(format!("undecodable transfer: {e}"));
-                        continue;
-                    }
+                let admitted = match kind {
+                    Kind::Transfer => admit_one::<SignedTransfer>(&json, &wanted, |st| st.id(), |st| {
+                        core.submit(st, source.clone()).map(|_| ())
+                    }),
+                    Kind::Vote => admit_one::<SignedVote>(&json, &wanted, |v| v.id(), |v| {
+                        core.submit_vote(v, source.clone()).map(|_| ())
+                    }),
+                    Kind::Evidence => admit_one::<SlashEvidence>(&json, &wanted, |e| e.id(), |e| {
+                        core.submit_evidence(e, source.clone()).map(|_| ())
+                    }),
                 };
-                if !wanted.contains(&st.id()) {
-                    faults.push("sent a transfer that was not requested".into());
-                    continue;
+                if let Err(f) = admitted {
+                    faults.push(format!("{}: {f}", kind.name()));
                 }
-                if let Err(e) = core.submit(st, source.clone())
-                    && is_misbehaviour(&e) {
-                        faults.push(format!("invalid transfer: {e}"));
-                    }
             }
             faults
         })
@@ -487,14 +622,7 @@ impl Network {
 
         for (addr, mut client) in targets {
             let from_peer = Source::Peer(addr.clone());
-            let ids: Vec<Vec<u8>> = batch
-                .iter()
-                .filter_map(|e| match e {
-                    Event::NewTransfer { id, source } if *source != from_peer => Some(id.to_vec()),
-                    _ => None,
-                })
-                .take(MAX_ANNOUNCE_IDS)
-                .collect();
+            let ids = GossipIds::from_events(batch, &from_peer);
             let tell_tip = new_tip_sources.iter().any(|s| **s != from_peer);
             if ids.is_empty() && !tell_tip {
                 continue;
@@ -509,14 +637,21 @@ impl Network {
         }
     }
 
-    /// Announce every pending transfer id (and our tip) to one peer, in chunks.
+    /// Announce every pending transfer, vote and evidence id (and our chain
+    /// status) to one peer, in chunks.
     fn announce_pending_to(self: &Arc<Self>, addr: &str, client: NodeClient<Channel>) {
-        let ids: Vec<Vec<u8>> = self.core.with_state(|_, m| m.pending().iter().map(|p| p.id.to_vec()).collect());
-        if ids.is_empty() {
+        let transfers: Vec<Vec<u8>> = self.core.with_state(|_, m| m.pending().iter().map(|p| p.id.to_vec()).collect());
+        let (votes, evidence) = self.core.pending_vote_ids();
+        let pending = GossipIds {
+            transfers,
+            votes: votes.iter().map(|i| i.to_vec()).collect(),
+            evidence: evidence.iter().map(|i| i.to_vec()).collect(),
+        };
+        if pending.is_empty() {
             return;
         }
-        for chunk in ids.chunks(MAX_ANNOUNCE_IDS) {
-            let req = self.announce_request(chunk.to_vec());
+        for chunk in pending.chunks(MAX_ANNOUNCE_IDS) {
+            let req = self.announce_request(chunk);
             let (net, addr, mut client) = (self.clone(), addr.to_string(), client.clone());
             tokio::spawn(async move {
                 if let Err(e) = client.announce(req).await {
@@ -549,7 +684,13 @@ impl Network {
             match client.handshake(self.handshake_request()).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
-                    if self.note_peer_tip(&addr, resp.height, work_from_bytes(&resp.cumulative_work)) {
+                    let status = PeerStatus {
+                        height: resp.height,
+                        work: work_from_bytes(&resp.cumulative_work),
+                        justified_height: resp.justified_height,
+                        finalized_height: resp.finalized_height,
+                    };
+                    if self.note_peer_tip(&addr, status) {
                         self.sync_logged(&addr).await;
                     }
                     // Re-offer pending transfers in case an earlier announce was lost.
@@ -628,6 +769,10 @@ impl NodeRpc for GrpcNode {
             tip_hash: ours.tip_hash,
             cumulative_work: ours.cumulative_work,
             listen_addr: ours.listen_addr,
+            justified_height: ours.justified_height,
+            justified_id: ours.justified_id,
+            finalized_height: ours.finalized_height,
+            finalized_id: ours.finalized_id,
         }))
     }
 
@@ -657,7 +802,7 @@ impl NodeRpc for GrpcNode {
     async fn announce(&self, req: Request<AnnounceRequest>) -> Result<Response<AnnounceResponse>, Status> {
         let who = caller(&req)?;
         let req = req.into_inner();
-        if req.transfer_ids.len() > MAX_ANNOUNCE_IDS {
+        if req.transfer_ids.len() + req.vote_ids.len() + req.evidence_ids.len() > MAX_ANNOUNCE_IDS {
             return Err(Status::invalid_argument(format!("at most {MAX_ANNOUNCE_IDS} ids per announce")));
         }
         // Reply at once; fetching happens in the background.
@@ -675,6 +820,140 @@ impl NodeRpc for GrpcNode {
         let transfer_json =
             self.net.core.pending_by_id(&ids).iter().map(json).collect::<Result<Vec<_>, Status>>()?;
         Ok(Response::new(GetTransfersResponse { transfer_json }))
+    }
+
+    async fn get_votes(&self, req: Request<GetVotesRequest>) -> Result<Response<GetVotesResponse>, Status> {
+        let ids = request_ids(&req.into_inner().ids, MAX_GET_VOTES)?;
+        let vote_json = self.net.core.votes_by_id(&ids).iter().map(json).collect::<Result<Vec<_>, Status>>()?;
+        Ok(Response::new(GetVotesResponse { vote_json }))
+    }
+
+    async fn get_evidence(&self, req: Request<GetEvidenceRequest>) -> Result<Response<GetEvidenceResponse>, Status> {
+        let ids = request_ids(&req.into_inner().ids, MAX_GET_VOTES)?;
+        let evidence_json = self.net.core.evidence_by_id(&ids).iter().map(json).collect::<Result<Vec<_>, Status>>()?;
+        Ok(Response::new(GetEvidenceResponse { evidence_json }))
+    }
+
+    type GetFinalityStream = FinalityStream;
+
+    async fn get_finality(&self, _: Request<GetFinalityRequest>) -> Result<Response<FinalityStream>, Status> {
+        let core = self.net.core.clone();
+        let cert = tokio::task::spawn_blocking(move || core.certificate()).await.map_err(|e| Status::internal(e.to_string()))?;
+        let mut msgs: Vec<Result<FinalityMessage, Status>> = cert
+            .links
+            .iter()
+            .map(|l| json(l).map(|link_json| FinalityMessage { link_json, headers_json: Vec::new() }))
+            .collect();
+        for chunk in cert.headers.chunks(CERT_HEADERS_PER_MESSAGE) {
+            msgs.push(json(&chunk).map(|headers_json| FinalityMessage { link_json: Vec::new(), headers_json }));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(msgs))))
+    }
+}
+
+type FinalityStream = Pin<Box<dyn Stream<Item = Result<FinalityMessage, Status>> + Send>>;
+
+/// Requested ids, at most `max`.
+fn request_ids(ids: &[Vec<u8>], max: usize) -> Result<Vec<Id>, Status> {
+    if ids.len() > max {
+        return Err(Status::invalid_argument(format!("at most {max} ids per request")));
+    }
+    Ok(ids.iter().filter_map(|b| to_id(b)).collect())
+}
+
+/// Ids carried by one announce.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GossipIds {
+    pub transfers: Vec<Vec<u8>>,
+    pub votes: Vec<Vec<u8>>,
+    pub evidence: Vec<Vec<u8>>,
+}
+
+impl GossipIds {
+    /// Ids from a batch of events, leaving out items that came from `peer`,
+    /// at most `MAX_ANNOUNCE_IDS` in total.
+    pub fn from_events(batch: &[Event], peer: &Source) -> Self {
+        let mut ids = GossipIds::default();
+        for e in batch {
+            if ids.len() >= MAX_ANNOUNCE_IDS {
+                break;
+            }
+            match e {
+                Event::NewTransfer { id, source } if source != peer => ids.transfers.push(id.to_vec()),
+                Event::NewVote { id, source } if source != peer => ids.votes.push(id.to_vec()),
+                Event::NewEvidence { id, source } if source != peer => ids.evidence.push(id.to_vec()),
+                _ => {}
+            }
+        }
+        ids
+    }
+
+    pub fn len(&self) -> usize {
+        self.transfers.len() + self.votes.len() + self.evidence.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Split into announces of at most `max` ids each.
+    pub fn chunks(&self, max: usize) -> Vec<GossipIds> {
+        let all: Vec<(u8, &Vec<u8>)> = self
+            .transfers
+            .iter()
+            .map(|i| (0, i))
+            .chain(self.votes.iter().map(|i| (1, i)))
+            .chain(self.evidence.iter().map(|i| (2, i)))
+            .collect();
+        all.chunks(max.max(1))
+            .map(|c| {
+                let mut g = GossipIds::default();
+                for (k, id) in c {
+                    match k {
+                        0 => g.transfers.push((*id).clone()),
+                        1 => g.votes.push((*id).clone()),
+                        _ => g.evidence.push((*id).clone()),
+                    }
+                }
+                g
+            })
+            .collect()
+    }
+}
+
+/// What a fetched gossip item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Transfer,
+    Vote,
+    Evidence,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Transfer => "transfer",
+            Kind::Vote => "vote",
+            Kind::Evidence => "evidence",
+        }
+    }
+}
+
+/// Decode one fetched item, check it was requested, and submit it.
+/// Returns a fault description if the peer misbehaved.
+fn admit_one<T: serde::de::DeserializeOwned>(
+    json: &[u8],
+    wanted: &[Id],
+    id: impl Fn(&T) -> Id,
+    submit: impl FnOnce(T) -> Result<(), LedgerError>,
+) -> Result<(), String> {
+    let item: T = serde_json::from_slice(json).map_err(|e| format!("undecodable: {e}"))?;
+    if !wanted.contains(&id(&item)) {
+        return Err("not requested".into());
+    }
+    match submit(item) {
+        Err(e) if is_misbehaviour(&e) => Err(format!("invalid: {e}")),
+        _ => Ok(()),
     }
 }
 
@@ -718,6 +997,38 @@ mod tests {
         assert!(!is_block_misbehaviour(&LedgerError::DuplicateBlock));
         assert!(!is_block_misbehaviour(&LedgerError::UnknownParent));
         assert!(!is_block_misbehaviour(&LedgerError::TimestampInFuture));
+        assert!(!is_block_misbehaviour(&LedgerError::ConflictsWithFinalized), "honest minority fork");
+        assert!(!is_block_misbehaviour(&LedgerError::NeedsRecovery("disk".into())));
+        assert!(is_misbehaviour(&LedgerError::Finality(FinalityError::Signature(TransferError::BadSignature))));
+        assert!(is_misbehaviour(&LedgerError::Finality(FinalityError::NotValidator)));
+        assert!(!is_misbehaviour(&LedgerError::Finality(FinalityError::Stale)), "views differ honestly");
+        assert!(!is_misbehaviour(&LedgerError::Finality(FinalityError::SourceNotJustified)));
+    }
+
+    #[test]
+    fn peers_rank_by_justification_then_work() {
+        let peer = |j, w, f| PeerStatus { height: 9, work: w, justified_height: j, finalized_height: f };
+        assert!(peer_is_ahead(&peer(4, 10, 0), (2, 1_000), 0), "better justified, less work");
+        assert!(!peer_is_ahead(&peer(2, 999, 0), (2, 1_000), 0));
+        assert!(peer_is_ahead(&peer(2, 1_001, 0), (2, 1_000), 0));
+        assert!(peer_is_ahead(&peer(0, 0, 4), (2, 1_000), 2), "higher finalized checkpoint");
+    }
+
+    #[test]
+    fn gossip_ids_split_into_bounded_announces() {
+        let ids = GossipIds { transfers: vec![vec![1]; 3], votes: vec![vec![2]; 2], evidence: vec![vec![3]] };
+        let chunks = ids.chunks(4);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[0].transfers.len(), chunks[0].votes.len()), (3, 1));
+        assert_eq!((chunks[1].votes.len(), chunks[1].evidence.len()), (1, 1));
+        let me = Source::Peer("x".into());
+        let batch = vec![
+            Event::NewVote { id: [1; 64], source: me.clone() },
+            Event::NewVote { id: [2; 64], source: Source::Local },
+            Event::NewEvidence { id: [3; 64], source: Source::Local },
+        ];
+        let from = GossipIds::from_events(&batch, &me);
+        assert_eq!((from.votes.len(), from.evidence.len()), (1, 1), "not echoed back to its source");
     }
 
     #[test]

@@ -19,11 +19,12 @@
   .chips { display: flex; gap: 8px; flex-wrap: wrap; }
   .chip { background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); }
   .chip b { color: var(--text); font-weight: 600; }
-  main { padding: 20px 24px 48px; display: grid; gap: 20px; max-width: 1280px; margin: 0 auto; }
+  main { padding: 20px 24px 48px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; max-width: 1280px; margin: 0 auto; }
+  main > *, .top > * { min-width: 0; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
   h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
-  .top { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
-  @media (max-width: 860px) { .top { grid-template-columns: 1fr; } }
+  .top { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 20px; }
+  @media (max-width: 860px) { .top { grid-template-columns: minmax(0, 1fr); } }
   .wallets { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
   .wallet { position: relative; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 12px; transition: border-color .3s; }
   .wallet.flash-out { border-color: var(--bad); }
@@ -80,6 +81,50 @@
   .pool { display: flex; flex-wrap: wrap; gap: 8px; min-height: 40px; }
   .ptx { background: var(--panel-2); border: 1px dashed var(--accent); border-radius: 6px; padding: 6px 10px; font-size: 12px; animation: slidein .4s ease-out; }
   .ptx small { color: var(--muted); }
+  .rx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 10px; margin-bottom: 14px; }
+  .rx-stat { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .rx-stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .rx-stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .rx-stat .s { font-size: 11px; color: var(--muted); }
+  .rx-scroll { max-width: 100%; overflow-x: auto; }
+  .pipe { width: 100%; min-width: 700px; max-width: 1004px; height: auto; display: block; margin-bottom: 6px; }
+  .pipe .box { fill: var(--panel-2); stroke: var(--line); stroke-width: 1.5; }
+  .pipe .box.on { stroke: var(--accent); }
+  .pipe .box.off { opacity: .45; }
+  .pipe text { fill: var(--text); font: 600 12px system-ui, sans-serif; }
+  .pipe text.sub { fill: var(--muted); font: 400 10.5px system-ui, sans-serif; }
+  .pipe .wire { stroke: var(--line); stroke-width: 2; fill: none; }
+  .pipe .wire.live { stroke: var(--accent); stroke-dasharray: 4 6; animation: flow 0.8s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -10; } }
+  .pipe .building { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 8 8; animation: flow 0.6s linear infinite; }
+  .epoch { margin: 12px 0 16px; font-size: 12px; color: var(--muted); }
+  .epoch .track { position: relative; height: 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; margin: 6px 0; overflow: hidden; }
+  .epoch .fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 4px; }
+  .chart-title { font-size: 12px; color: var(--muted); margin: 10px 0 4px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .chart-title b { color: var(--text); font-weight: 600; }
+  .chart { width: 100%; min-width: 700px; max-width: 1000px; height: auto; display: block; }
+  .chart .grid { stroke: var(--line); stroke-width: 1; }
+  .chart .axis { fill: var(--muted); font: 10px system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+  .chart .target { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 5 4; }
+  .chart .dot { fill: var(--accent); stroke: var(--panel); stroke-width: 2; }
+  .chart .dot.miss { fill: var(--muted); }
+  .chart .hit { fill: transparent; cursor: crosshair; }
+  .chart .bar { fill: var(--accent); opacity: .75; }
+  .chart .lbl { fill: var(--text); font: 600 10.5px system-ui, sans-serif; }
+  .tip { position: fixed; z-index: 20; pointer-events: none; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.4); display: none; font-variant-numeric: tabular-nums; }
+  .rx-note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .fin-status { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .fin-bar { position: relative; height: 12px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; margin: 6px 0 4px; }
+  .fin-bar .fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 6px; transition: width .4s; }
+  .fin-bar .fill.ok { background: var(--ok); }
+  .fin-bar .mark { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); }
+  .fin-bar .mark span { position: absolute; top: -18px; left: -12px; font-size: 10px; color: var(--muted); white-space: nowrap; }
+  .alert { border: 1px solid var(--bad); color: var(--bad); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+  .badge { display: inline-block; font-size: 10px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; border-radius: 4px; padding: 1px 6px; margin-right: 4px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.final { color: var(--ok); border-color: var(--ok); }
+  .badge.just { color: var(--accent); border-color: var(--accent); }
+  .badge.slash { color: var(--bad); border-color: var(--bad); }
+  .block.finalized { border-left: 3px solid var(--ok); }
   .bench-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
   .bench-head h2 { margin: 0; }
 </style>
@@ -118,6 +163,19 @@
     <div class="pool" id="pool"></div>
   </section>
 
+  <section id="finSection">
+    <h2>Finality: validator checkpoints</h2>
+    <div id="finality"></div>
+  </section>
+
+  <section id="rxSection">
+    <h2>Proof of work: RandomX</h2>
+    <div class="rx-stats" id="rxStats"></div>
+    <div class="rx-scroll" id="rxPipe" tabindex="0" role="region" aria-label="RandomX pipeline"></div>
+    <div class="epoch" id="rxEpoch"></div>
+    <div id="rxCharts"></div>
+  </section>
+
   <section id="peerSection">
     <h2>Peers</h2>
     <div id="peers"></div>
@@ -142,6 +200,7 @@
   </section>
 </main>
 
+<div class="tip" id="tip"></div>
 <script>
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -163,7 +222,15 @@ const coin = (units) => {
 };
 /** Hashes per second with a unit. */
 const rate = (hps) => hps >= 1e6 ? `${(hps / 1e6).toFixed(2)} MH/s` : hps >= 1e3 ? `${(hps / 1e3).toFixed(1)} kH/s` : `${Math.round(hps)} H/s`;
-const confirmText = (b, s) => b.confirmations >= s.final_confirmations ? "final" : `${b.confirmations} conf`;
+/** Confirmation depth, and whether the block is under the finalized checkpoint. */
+const confirmText = (b) => b.finalized ? `final &middot; ${b.confirmations} conf` : `${b.confirmations} conf`;
+/** Badges for a block card: finalized, checkpoint, justified, votes, evidence. */
+const blockBadges = (b) => [
+  b.finalized ? `<span class="badge final">final</span>` : "",
+  b.checkpoint ? `<span class="badge ${b.justified ? "just" : ""}">${b.justified ? "justified" : "checkpoint"}</span>` : "",
+  b.votes.length ? `<span class="badge">${b.votes.length} vote${b.votes.length === 1 ? "" : "s"}</span>` : "",
+  b.evidence.length ? `<span class="badge slash">${b.evidence.length} slashing</span>` : "",
+].join("");
 
 async function api(path, body) {
   const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -178,11 +245,12 @@ function renderChips(s) {
     ? `<span class="chip">node <b>${esc(s.role)}</b></span>
        <span class="chip">chain <b>${esc(s.chain_id)}</b></span>
        <span class="chip">height <b>${s.height}</b></span>
+       ${s.finality ? `<span class="chip">finalized <b>#${s.finality.finalized.height}</b> &middot; justified <b>#${s.finality.justified.height}</b></span>` : ""}
        <span class="chip">difficulty <b>${fmt(s.difficulty)}</b></span>
        ${s.mining ? `<span class="chip">hashrate <b>${rate(s.mining.hash_rate)}</b></span>` : ""}
        <span class="chip">issued <b>${coin(s.generated)}</b></span>
        <span class="chip">next reward <b>${coin(s.next_reward)}</b></span>
-       <span class="chip">PoW <b>SHA-256d</b>, ${s.target_block_secs / 60} min blocks</span>
+       <span class="chip">PoW <b>RandomX</b>${s.mining ? ` ${esc(s.mining.mode)}` : ""}, ${s.target_block_secs / 60} min blocks</span>
        <span class="chip">allowed <b>${s.allowed_schemes.map(esc).join(", ")}</b></span>
        ${s.role !== "offline" ? `<span class="chip">peers <b>${s.peers.length}</b></span>` : ""}`
     : `<span class="chip">no ledger yet</span>`;
@@ -198,6 +266,7 @@ function renderWallets(s) {
         <div class="bal">${coin(a.balance)}</div>
         <div class="pending-bal">${a.pending_balance !== a.balance ? `${coin(a.pending_balance)} after pending` : ""}${a.immature ? ` +${coin(a.immature)} maturing` : ""}</div>
         <div class="meta">${a.scheme ? esc(a.scheme) : "no local key"} &middot; next tx #${a.pending_nonce}</div>
+        ${a.voting_weight ? `<div class="meta">${a.slashed ? `<span class="badge slash">slashed</span>` : `<span class="badge just">validator</span>`} ${coin(a.locked)} locked &middot; weight ${fmt(a.voting_weight)}</div>` : ""}
       </div>`).join("")
     : `<div class="empty">No wallets. Run <code>ql demo</code> or <code>ql wallet new alice</code>.</div>`;
 
@@ -228,13 +297,14 @@ function renderChain(s) {
     const isNew = knownHeight >= 0 && b.height > knownHeight;
     parts.push(`<div class="link">prev</div>`);
     parts.push(`
-      <div class="block ${selected === b.height ? "sel" : ""} ${isNew ? "new" : ""}" data-h="${b.height}">
+      <div class="block ${selected === b.height ? "sel" : ""} ${isNew ? "new" : ""} ${b.finalized ? "finalized" : ""}" data-h="${b.height}">
         <div class="h">Block <small>#${b.height} &middot; ${time(b.timestamp_ms)}</small></div>
         <div class="hash">prev ${short(b.prev_id)}</div>
         <div class="hash">id <b>${short(b.id)}</b></div>
-        <div class="hash">pow ${short(b.pow_hash, 12)} &middot; diff ${fmt(b.difficulty)}</div>
+        <div class="hash">RandomX ${short(b.pow_hash, 12)} &middot; diff ${fmt(b.difficulty)}</div>
         <div class="hash">mined by ${label(b.miner_name, b.miner)} &middot; ${coin(b.reward)}</div>
-        <div class="hash" style="color:${b.confirmations >= s.final_confirmations ? "var(--ok)" : "var(--accent)"}">${confirmText(b, s)}</div>
+        <div class="hash" style="color:${b.finalized ? "var(--ok)" : "var(--accent)"}">${confirmText(b)}</div>
+        <div>${blockBadges(b)}</div>
         <div class="hash">${b.transfers.length} transfer${b.transfers.length === 1 ? "" : "s"} &middot; ${kb(b.size_bytes)}</div>
         <div class="tx">${b.transfers.slice(0, 3).map(txLine).join("<br>")}${b.transfers.length > 3 ? `<br><small style="color:var(--muted)">+${b.transfers.length - 3} more</small>` : ""}</div>
       </div>`);
@@ -264,12 +334,17 @@ function renderDetail(s) {
       <dt>time</dt><dd>${new Date(b.timestamp_ms).toISOString()}</dd>
       <dt>id (SHA-512)</dt><dd>${b.id}</dd>
       <dt>prev id</dt><dd>${b.prev_id}</dd>
-      <dt>pow (SHA-256d)</dt><dd>${b.pow_hash}</dd>
+      <dt>pow (RandomX)</dt><dd>${b.pow_hash}</dd>
+      <dt>RandomX key</dt><dd>id of block #${b.seed_height}${b.seed_height === 0 ? " (genesis)" : ""}</dd>
       <dt>difficulty</dt><dd>${fmt(b.difficulty)} (about ${fmt(b.difficulty)} hashes on average)</dd>
+      <dt>winning hash</dt><dd>meets difficulty ${fmt(b.pow_difficulty)}, ${luck(b)} the target</dd>
+      <dt>finality</dt><dd>${b.finalized ? "final: on the finalized checkpoint's ancestry, no branch may replace it" : "not final yet"}${b.checkpoint ? ` &middot; checkpoint${b.justified ? " (justified)" : ""}` : ""}</dd>
+      <dt>votes carried</dt><dd>${b.votes.length ? b.votes.map((v) => `${label(v.validator_name, v.validator)}: #${v.source_height} &rarr; #${v.target_height}`).join("<br>") : "none"}</dd>
+      ${b.evidence.length ? `<dt>slashing evidence</dt><dd>${b.evidence.map((e) => `${label(e.validator_name, e.validator)} (${esc(e.kind)} vote)`).join("<br>")}</dd>` : ""}
       <dt>nonce</dt><dd>${b.nonce}</dd>
       <dt>miner</dt><dd>${b.miner_name ? esc(b.miner_name) + " " : ""}${b.miner}</dd>
       <dt>reward</dt><dd>${coin(b.reward)} coins, spendable after 60 more blocks</dd>
-      <dt>confirmations</dt><dd>${b.confirmations}${b.confirmations >= state.final_confirmations ? " (final)" : ` of ${state.final_confirmations} for final`}</dd>
+      <dt>confirmations</dt><dd>${b.confirmations}</dd>
       <dt>transfers</dt><dd>${b.transfers.length}</dd>
       <dt>block size</dt><dd>${fmt(b.size_bytes)} B</dd>
     </dl>
@@ -297,8 +372,8 @@ function renderPeers(s) {
   if (!running) return;
   const me = `<div class="meta">this node: <code>${esc(s.p2p_addr)}</code> &middot; node id <code title="${esc(s.node_id)}">${short(s.node_id, 16)}</code> &middot; gRPC over TLS 1.3, X25519MLKEM768</div>`;
   $("peers").innerHTML = me + (s.peers.length
-    ? `<table style="margin-top:8px"><tr><th>peer</th><th>node id</th><th>height</th><th>status</th></tr>
-        ${s.peers.map((p) => `<tr><td style="font-family:var(--mono)">${esc(p.addr)}</td><td style="font-family:var(--mono)" title="${esc(p.node_id)}">${short(p.node_id, 16)}</td><td>${p.height}</td>
+    ? `<table style="margin-top:8px"><tr><th>peer</th><th>node id</th><th>height</th><th>justified</th><th>finalized</th><th>status</th></tr>
+        ${s.peers.map((p) => `<tr><td style="font-family:var(--mono)">${esc(p.addr)}</td><td style="font-family:var(--mono)" title="${esc(p.node_id)}">${short(p.node_id, 16)}</td><td>${p.height}</td><td>#${p.justified_height}</td><td>#${p.finalized_height}</td>
           <td>${p.height < s.height ? "behind" : p.height > s.height ? "ahead (syncing)" : "in sync"}${p.strikes ? `, ${p.strikes} strike${p.strikes === 1 ? "" : "s"}` : ""}</td></tr>`).join("")}
       </table>`
     : `<div class="empty" style="margin-top:8px">No peers. Start another node with <code>--peer ${esc(s.p2p_addr)}#${esc(s.node_id)}</code>.</div>`);
@@ -341,8 +416,209 @@ function flashBalanceChanges(prev, next) {
   }
 }
 
+/** How far past the target the winning hash went, e.g. "3.2x". */
+function luck(b) {
+  const x = b.pow_difficulty / b.difficulty;
+  return `${x >= 100 ? fmt(Math.round(x)) : x.toFixed(1)}x`;
+}
+
+const MiB = 1024 * 1024;
+const mem = (bytes) => bytes >= 1024 * MiB ? `${(bytes / (1024 * MiB)).toFixed(1)} GiB` : `${Math.round(bytes / MiB)} MiB`;
+/** Compact number for chart axes: 1.2k, 3.4M, 5.6G. */
+const compact = (n) => {
+  const u = [[1e12, "T"], [1e9, "G"], [1e6, "M"], [1e3, "k"]].find(([v]) => n >= v);
+  return u ? `${+(n / u[0]).toFixed(n / u[0] < 10 ? 1 : 0)}${u[1]}` : String(Math.round(n));
+};
+
+function datasetText(m) {
+  const d = m.dataset;
+  if (d.state === "off") return ["off", "light mode: dataset items computed on demand"];
+  if (d.state === "building") return ["building", `${Math.round((Date.now() - d.started_ms) / 1000)} s so far, mining in light mode meanwhile`];
+  if (d.state === "ready") return ["ready", `built in ${(d.build_ms / 1000).toFixed(1)} s for seed block #${d.seed_height}`];
+  return ["failed", esc(d.error || "unknown error") + ", mining in light mode"];
+}
+
+function renderPow(s) {
+  const p = s.pow;
+  $("rxSection").style.display = p ? "" : "none";
+  if (!p) return;
+  const m = s.mining;
+  const stat = (k, v, sub) => `<div class="rx-stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
+  const [dsState, dsSub] = m ? datasetText(m) : ["-", "not mining"];
+  $("rxStats").innerHTML = [
+    stat("mode", m ? esc(m.mode) : "verify only", m ? `${m.threads} thread${m.threads === 1 ? "" : "s"}` : "light mode, 256 MiB"),
+    stat("hash rate", m ? rate(m.hash_rate) : "-", m ? `${rate(m.average_hash_rate)} average` : "this node does not mine"),
+    stat("hashes", m ? compact(m.total_hashes) : "-", m ? `${m.blocks_found} block${m.blocks_found === 1 ? "" : "s"} found` : ""),
+    stat("difficulty", compact(s.difficulty), `about ${compact(s.difficulty)} hashes per block`),
+    stat("dataset", dsState, dsSub),
+    stat("memory", m && m.mode === "fast" ? mem(p.dataset_bytes + p.cache_bytes) : mem(p.cache_bytes), m && m.mode === "fast" ? "dataset + cache" : "cache"),
+  ].join("");
+  renderPipe(s);
+  renderEpoch(s);
+  renderPowCharts(s);
+}
+
+/** The RandomX pipeline: seed block -> Argon2d cache -> dataset -> VM -> hash vs target. */
+function renderPipe(s) {
+  const p = s.pow, m = s.mining;
+  const fast = m && m.mode === "fast", ds = m ? m.dataset.state : "off";
+  const live = !!m;
+  const boxes = [
+    { t: `Seed block #${p.seed_height}`, sub: `key ${short(p.seed_key, 12)}...`, cls: "on" },
+    { t: "Cache (Argon2d)", sub: `${mem(p.cache_bytes)}, from the key`, cls: "on" },
+    { t: "Dataset", sub: fast ? (ds === "ready" ? `${mem(p.dataset_bytes)} in RAM` : ds === "building" ? "building..." : ds) : "light: items on demand", cls: fast && ds === "ready" ? "on" : "off", building: fast && ds === "building" },
+    { t: "VM: random programs", sub: "8 programs x 2048 loops", cls: "on" },
+    { t: "Hash <= target?", sub: `difficulty ${compact(s.difficulty)}`, cls: "on" },
+  ];
+  const W = 1000, bw = 168, gap = (W - bw * boxes.length) / (boxes.length - 1), y = 10, h = 58;
+  const parts = boxes.map((b, i) => {
+    const x = i * (bw + gap);
+    return `<rect class="box ${b.cls}" x="${x}" y="${y}" width="${bw}" height="${h}" rx="8"/>
+      ${b.building ? `<rect class="building" x="${x}" y="${y}" width="${bw}" height="${h}" rx="8"/>` : ""}
+      <text x="${x + bw / 2}" y="${y + 25}" text-anchor="middle">${esc(b.t)}</text>
+      <text class="sub" x="${x + bw / 2}" y="${y + 43}" text-anchor="middle">${esc(b.sub)}</text>`;
+  });
+  for (let i = 0; i < boxes.length - 1; i++) {
+    const x1 = i * (bw + gap) + bw, x2 = x1 + gap;
+    parts.push(`<path class="wire ${live ? "live" : ""}" d="M${x1 + 3} ${y + h / 2} H${x2 - 7}"/><path d="M${x2 - 8} ${y + h / 2 - 4} L${x2 - 2} ${y + h / 2} L${x2 - 8} ${y + h / 2 + 4}" fill="var(--muted)"/>`);
+  }
+  // Header + nonce feed into the VM from below.
+  const vx = 3 * (bw + gap) + bw / 2;
+  parts.push(`<path class="wire ${live ? "live" : ""}" d="M${vx} ${y + h + 26} V${y + h + 4}"/>
+    <text class="sub" x="${vx}" y="${y + h + 40}" text-anchor="middle">block header + nonce</text>`);
+  $("rxPipe").innerHTML = `<svg class="pipe" viewBox="-2 0 ${W + 4} ${y + h + 46}" role="img" aria-label="RandomX pipeline">${parts.join("")}</svg>`;
+}
+
+/** Progress through the current RandomX key epoch. */
+function renderEpoch(s) {
+  const p = s.pow;
+  const next = s.height + 1;
+  const start = p.next_seed_change - p.epoch_blocks > p.epoch_blocks ? p.next_seed_change - p.epoch_blocks : 1;
+  const pct = Math.min(100, ((next - start) / (p.next_seed_change - start)) * 100);
+  $("rxEpoch").innerHTML = `Key epoch: block #${fmt(next)} is keyed by block #${fmt(p.seed_height)}.
+    The key changes every ${fmt(p.epoch_blocks)} blocks, ${p.seed_lag} blocks after its seed block, so miners can prepare the next dataset.
+    <div class="track"><div class="fill" style="width:${pct}%"></div></div>
+    <span>blocks #${fmt(start)} to #${fmt(p.next_seed_change - 1)}</span><span style="float:right">${fmt(p.next_seed_change - next)} blocks until the next key</span>`;
+}
+
+/** Scale helpers for the charts. */
+const linear = (d0, d1, r0, r1) => (v) => r0 + ((v - d0) / (d1 - d0 || 1)) * (r1 - r0);
+const log10 = (v) => Math.log10(Math.max(1, v));
+
+function renderPowCharts(s) {
+  const m = s.mining;
+  if (!m || !m.history.length) {
+    $("rxCharts").innerHTML = `<div class="rx-note">${m ? "Collecting hashes..." : "Start this node with <code>--mine &lt;wallet&gt;</code> (add <code>--mine-mode fast</code> for the 2 GiB dataset) to see live hashing."}</div>`;
+    return;
+  }
+  const H = m.history, W = 1000, L = 44, R = 24;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const t0 = (nowSec - 120) * 1000, t1 = nowSec * 1000;
+  const x = linear(t0, t1, L, W - R);
+  const pts = H.filter((h) => h.t_ms >= t0);
+  const target = s.difficulty;
+
+  // Lottery: best hash each second as the difficulty it meets, log scale, vs the target line.
+  const top = Math.ceil(log10(Math.max(target * 4, ...pts.map((h) => h.best)))) || 1;
+  const lh = 190, ly = linear(0, top, lh - 20, 24);
+  const grid = [];
+  for (let e = 0; e <= top; e++) grid.push(`<line class="grid" x1="${L}" x2="${W - R}" y1="${ly(e)}" y2="${ly(e)}"/><text class="axis" x="${L - 6}" y="${ly(e) + 3}" text-anchor="end">${compact(10 ** e)}</text>`);
+  for (let k = 0; k <= 4; k++) { const t = t0 + k * 30000; grid.push(`<text class="axis" x="${x(t)}" y="${lh - 4}" text-anchor="middle">${k === 4 ? "now" : `-${120 - k * 30}s`}</text>`); }
+  const ty = ly(log10(target));
+  const dots = pts.map((h, i) => {
+    const cx = x(h.t_ms + 500), cy = ly(log10(h.best));
+    return `<circle class="dot ${h.best >= h.target ? "" : "miss"}" cx="${cx}" cy="${cy}" r="${h.found ? 6 : 4}"/>
+      ${h.found ? `<text class="lbl" x="${cx}" y="${cy - 10}" text-anchor="middle">block</text>` : ""}
+      <circle class="hit" data-i="${i}" cx="${cx}" cy="${cy}" r="10"/>`;
+  });
+  const lottery = `<svg class="chart" id="lotteryChart" viewBox="0 0 ${W} ${lh}" role="img" aria-label="Best hash per second versus target difficulty">
+    ${grid.join("")}
+    <line class="target" x1="${L}" x2="${W - R}" y1="${ty}" y2="${ty}"/>
+    <text class="lbl" x="${W - R}" y="${ty - 6}" text-anchor="end">target ${compact(target)}</text>
+    ${dots.join("")}</svg>`;
+
+  // Hash rate: hashes counted in each second.
+  const maxH = Math.max(1, ...pts.map((h) => h.hashes));
+  const rh = 90, ry = linear(0, maxH, rh - 18, 6);
+  const bw = Math.max(2, (W - L - R) / 120 - 2);
+  const bars = pts.map((h, i) => `<rect class="bar" x="${x(h.t_ms) + 1}" y="${ry(h.hashes)}" width="${bw}" height="${Math.max(0, ry(0) - ry(h.hashes))}" rx="2"/>
+    <rect class="hit" data-i="${i}" x="${x(h.t_ms)}" y="0" width="${bw + 2}" height="${rh - 18}"/>`);
+  const rateSvg = `<svg class="chart" id="rateChart" viewBox="0 0 ${W} ${rh}" role="img" aria-label="Hashes per second">
+    <line class="grid" x1="${L}" x2="${W - R}" y1="${ry(0)}" y2="${ry(0)}"/><line class="grid" x1="${L}" x2="${W - R}" y1="${ry(maxH)}" y2="${ry(maxH)}"/>
+    <text class="axis" x="${L - 6}" y="${ry(maxH) + 3}" text-anchor="end">${compact(maxH)}</text><text class="axis" x="${L - 6}" y="${ry(0) + 3}" text-anchor="end">0</text>
+    ${bars.join("")}</svg>`;
+
+  $("rxCharts").innerHTML = `
+    <div class="chart-title"><span><b>Hash lottery</b>: best hash each second, as the difficulty it would meet (log scale). A dot above the dashed line wins a block.</span></div>
+    <div class="rx-scroll" tabindex="0" role="region" aria-label="Hash lottery">${lottery}</div>
+    <div class="chart-title"><span><b>Hashes per second</b>, last 2 minutes</span><span>${rate(m.hash_rate)} now</span></div>
+    <div class="rx-scroll" tabindex="0" role="region" aria-label="Hash rate">${rateSvg}</div>
+    <div class="rx-note">Each hash runs a fresh random program on a virtual CPU that reads the ${m.mode === "fast" ? "2 GiB dataset" : "dataset (rebuilt item by item from the 256 MiB cache in light mode)"}.
+      Memory latency and general-purpose CPU features dominate, so specialized hardware gains little. Every node checks each block with one light-mode hash.</div>`;
+  const tipFor = (h, kind) => kind === "lottery"
+    ? `${time(h.t_ms)}<br>best hash meets <b>${fmt(h.best)}</b><br>target ${fmt(h.target)}${h.found ? "<br><b>block found</b>" : ""}`
+    : `${time(h.t_ms)}<br><b>${fmt(h.hashes)}</b> hashes`;
+  for (const [id, kind] of [["lotteryChart", "lottery"], ["rateChart", "rate"]]) {
+    $(id).querySelectorAll(".hit").forEach((el) => {
+      el.addEventListener("mousemove", (ev) => showTip(ev, tipFor(pts[Number(el.dataset.i)], kind)));
+      el.addEventListener("mouseleave", hideTip);
+    });
+  }
+}
+
+function showTip(ev, html) {
+  const t = $("tip");
+  t.innerHTML = html;
+  t.style.display = "block";
+  t.style.left = Math.min(ev.clientX + 12, window.innerWidth - t.offsetWidth - 8) + "px";
+  t.style.top = ev.clientY + 12 + "px";
+}
+const hideTip = () => { $("tip").style.display = "none"; };
+
+/** Finality panel: checkpoints, the link being voted on, validators, this node's validator. */
+function renderFinality(s) {
+  const f = s.finality;
+  $("finSection").style.display = f ? "" : "none";
+  if (!f) return;
+  const alerts = [
+    f.halted ? `<div class="alert">Halted: ${esc(f.halted)}. Two conflicting checkpoints are both finalized; at least a third of the validator weight signed conflicting votes. This node stopped following new blocks.</div>` : "",
+    f.needs_recovery ? `<div class="alert">Ledger write failed: ${esc(f.needs_recovery)}. Restart the node to recover.</div>` : "",
+  ].join("");
+  const stat = (k, v, sub) => `<div class="rx-stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
+  const link = f.current_link;
+  const pct = (w) => f.total_weight ? Math.min(100, (w / f.total_weight) * 100) : 0;
+  const linkHtml = !f.total_weight
+    ? `<div class="empty">No genesis validators: finality stays at genesis and fork choice is proof of work only.</div>`
+    : link
+      ? `<div class="chart-title"><span><b>Current link</b>: #${link.source.height} &rarr; #${link.target_height} (justifies #${link.target_height} and finalizes #${link.source.height})</span><span>${fmt(link.weight)} of ${fmt(f.total_weight)} weight${link.quorum ? " &middot; quorum" : ""}</span></div>
+         <div class="fin-bar"><div class="fill ${link.quorum ? "ok" : ""}" style="width:${pct(link.weight)}%"></div><div class="mark" style="left:${pct(f.quorum_weight)}%"><span>2/3</span></div></div>
+         <div class="meta">${link.voters.length ? "voted: " + link.voters.map(esc).join(", ") : "no votes counted yet"}</div>`
+      : `<div class="empty">Waiting for checkpoint #${f.justified.height + f.checkpoint_interval} to be mined.</div>`;
+  const st = f.staker;
+  const stakerHtml = st
+    ? `<div class="meta" style="margin-top:10px">This node votes as <b>${label(st.name, st.address)}</b>: ${st.votes_signed} vote${st.votes_signed === 1 ? "" : "s"} signed${st.last_target !== null ? `, last #${st.last_source} &rarr; #${st.last_target}` : ""}${st.error ? ` &middot; <span style="color:var(--bad)">stopped: ${esc(st.error)}</span>` : st.abstaining ? ` &middot; ${esc(st.abstaining)}` : ""}</div>`
+    : `<div class="meta" style="margin-top:10px">This node does not vote. Run <code>ql validator init-journal --wallet &lt;name&gt;</code>, then <code>ql serve --stake &lt;name&gt;</code>.</div>`;
+  $("finality").innerHTML = `${alerts}
+    <div class="fin-status">
+      ${stat("finalized", `#${f.finalized.height}`, `id ${short(f.finalized.id, 12)}, never replaced`)}
+      ${stat("justified", `#${f.justified.height}`, `id ${short(f.justified.id, 12)}`)}
+      ${stat("next checkpoint", `#${f.next_checkpoint}`, `every ${f.checkpoint_interval} blocks`)}
+      ${stat("quorum", `${fmt(f.quorum_weight)} / ${fmt(f.total_weight)}`, "two thirds of genesis weight")}
+      ${stat("pending", `${f.pending_votes} vote${f.pending_votes === 1 ? "" : "s"}`, `${f.pending_evidence} slashing evidence`)}
+    </div>
+    ${linkHtml}
+    ${f.validators.length ? `<table style="margin-top:12px"><tr><th>validator</th><th>voting weight</th><th>share</th><th>locked</th><th>status</th></tr>
+      ${f.validators.map((v) => `<tr><td>${label(v.name, v.address)}</td><td>${fmt(v.weight)}</td><td>${(pct(v.weight)).toFixed(1)}%</td><td>${coin(v.locked)}</td>
+        <td>${v.slashed ? `<span class="badge slash">slashed</span>` : link && link.voters.includes(v.name || v.address) ? `<span class="badge final">voted</span>` : "active"}</td></tr>`).join("")}
+    </table>` : ""}
+    ${stakerHtml}`;
+}
+
 function render() {
+  hideTip();
   renderChips(state);
+  renderFinality(state);
+  renderPow(state);
   renderWallets(state);
   renderPool(state);
   renderPeers(state);

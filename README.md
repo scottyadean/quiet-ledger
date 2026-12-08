@@ -42,10 +42,11 @@ A future swap API could quote a trade, detect a confirmed deposit on a supported
 
 ```sh
 cargo build --release
-./target/release/ql demo                 # alice=100, bob=0, alice sends bob 10, mined into block 1
+./target/release/ql demo --block-secs 10 # alice=100 (+50 locked validator stake), bob=0, alice sends bob 10
+./target/release/ql validator init-journal --wallet alice   # once, before alice's first vote
 ./target/release/ql balances             # replays .ql/ledger.jsonl from genesis: 90 / 10
 ./target/release/ql bench --iterations 10
-./target/release/ql serve --mine alice   # node + miner + web UI at http://127.0.0.1:8787
+./target/release/ql serve --mine alice --stake alice   # node + RandomX miner + validator + web UI at http://127.0.0.1:8787
 ./target/release/ql transfer --from bob --to alice --amount 5 --node http://127.0.0.1:8787
 cargo test                               # all unit and integration tests
 ```
@@ -54,7 +55,7 @@ cargo test                               # all unit and integration tests
 
 `ql transfer --node URL` signs with the local wallet and submits the signed transfer to `/api/submit`, so the node never sees the wallet password or key. Without `--node`, `ql transfer` mines its one-transfer block right there (reward to the sender, or `--miner`). That is refused while a node holds the data directory's lock (`node.lock`).
 
-Other commands: `ql wallet new <name> [--scheme slh|ml]`, `ql wallet list`, `ql init --chain-id <id> [--alloc alice=100] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`. Use `--data <dir>` to pick a data directory (default `.ql`).
+Other commands: `ql wallet new <name> [--scheme slh|ml]`, `ql wallet list`, `ql init --chain-id <id> [--alloc alice=100] [--validator alice=30] [--checkpoint-interval 12] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`. Use `--data <dir>` to pick a data directory (default `.ql`).
 
 ## Consensus: proof of work
 
@@ -62,17 +63,25 @@ Defaults follow Monero where they fit; the differences are noted.
 
 | Rule | QL | Notes |
 |---|---|---|
-| Mining hash | SHA-256d over the block header | Behind `pow::pow_hash`, so it can be swapped. Merged mining with Bitcoin or RandomX (Monero's) are the candidates for a public network. |
+| Mining hash | RandomX over the block header | Monero's algorithm, through the reference C++ library (`randomx-rs`). CPU-oriented: each hash runs a random program that reads a 2 GiB dataset, so ASICs and GPUs gain little. |
+| RandomX key | Id of the block at `seed_height(h)`: changes every 2048 blocks, 64 blocks after the seed block | Same schedule as Monero (`rx_seedheight`); genesis keys the first 2,112 blocks. The key is the first 32 bytes of the seed block's SHA-512 id. |
 | Block time | 5 minutes | Monero uses 2. |
 | Difficulty | LWMA over the last 60 blocks, retargeted every block | Monero uses a 720-block trimmed window; LWMA was written for Monero-derived coins because that window swings badly on small chains. A single step can raise difficulty at most 10x, and solve times are clamped to 6x the target. |
-| Fork choice | Most cumulative difficulty (not most blocks) | Ties keep the first-seen branch. |
+| Fork choice | Must contain the finalized checkpoint; then the highest justified checkpoint; then most cumulative difficulty | Ties keep the first-seen branch. See "Checkpoint finality" below. |
 | Reorganization | Undo back to the common ancestor, apply the new branch | If the new branch fails validation it is marked invalid and the old chain is restored. Transfers from undone blocks go back to the mempool. |
 | Timestamps | After the median of the last 60 blocks; at most 30 minutes ahead of the node's clock | Monero: 60 blocks, 2 hours. |
 | Miner reward | Credited 60 blocks after the block | Monero: 60. |
-| Final | 72 confirmations (6 hours), shown in the UI | Speed is not a goal. |
+| Final | On or below the finalized checkpoint | Validators finalize a checkpoint every 12 blocks when they and the miners keep up; usually two intervals plus inclusion (2 hours or more). |
 | Block size | Up to 256 transfers | A dynamic size and fee market like Monero's comes later. |
 
-Block ids are SHA-512 of the header, like every other ledger hash; the proof of work is SHA-256d of the same header bytes. The ledger keeps every valid block (side branches included) in the append-only file, so replay reproduces the same tree and main chain.
+Block ids are SHA-512 of the header, like every other ledger hash; the proof of work is RandomX of the same header bytes, keyed by the seed block on the block's own branch. Nodes verify in RandomX light mode (256 MiB cache, one cache per key, shared by all threads), at tens of hashes per second per core, so replaying a long chain from genesis is now CPU-bound. Each block's RandomX hash is computed once on arrival and kept, so the UI does not recompute it.
+
+Mining (`ql serve --mine <wallet> --mine-threads N --mine-mode light|fast`):
+
+- `light` (default): 256 MiB, starts at once, about 50 hashes/s per thread on an Apple M-series core.
+- `fast`: a background thread builds the 2 GiB dataset (about 30 s, one thread); workers mine in light mode until it is ready, then switch (about 500 hashes/s per thread). When the key changes, the old dataset is released before the next is built.
+
+Building needs `cmake` and a C++ compiler (`brew install cmake` on macOS). The web UI's "Proof of work: RandomX" panel shows the pipeline (seed block, cache, dataset, VM, target), the key epoch, a per-second "hash lottery" chart (best hash vs target), and hashes per second. The ledger keeps every valid block (side branches included) in the append-only file, so replay reproduces the same tree and main chain.
 
 Layout:
 
@@ -84,6 +93,33 @@ Layout:
 Wallet files in `.ql/wallets/` store the private key seed encrypted: Argon2id (64 MiB, 3 passes) derives a 256-bit key from the password, and XChaCha20-Poly1305 encrypts the seed, with the wallet's name, scheme, address and public key authenticated alongside it. Files are created with mode 0600. Passwords are prompted for, or read from `QL_PASSWORD` for scripts. The web UI asks for the sender's wallet password on each transfer. Mining needs no key: rewards go to an address. The server binds to 127.0.0.1 only and refuses cross-origin POSTs.
 
 Addresses are the first 32 bytes of SHA-512 over the scheme tag and public key, which keeps 128-bit security against quantum preimage search.
+
+## Checkpoint finality
+
+RandomX keeps mining blocks. Validators fixed at genesis sign votes on checkpoints with their post-quantum wallet keys (ML-DSA-44 recommended: 2.4 KB signatures against 7.8 KB for SLH-DSA). Once a checkpoint is finalized, the node rejects any branch that would replace it, however much work that branch has. The design is Casper FFG ([Buterin and Griffith](https://arxiv.org/abs/1710.09437)) over proof of work.
+
+- **Checkpoints:** genesis, then every block whose height is a multiple of the genesis `checkpoint_interval` (12, about an hour).
+- **Validators:** genesis allocations with a `voting` part (`ql init --validator NAME=AMOUNT`). The voting part is locked for this protocol version and slashable; the rest is spendable. At most 256 validators. Bond and unbond transactions are reserved for validator rotation in a later version and are refused for now.
+- **Votes:** a validator signs `(genesis id, validator, source checkpoint, target checkpoint)`. Votes travel by gossip and are mined into blocks (at most 64 votes and 16 slashing evidence items per block, committed in the header), so replay, sync and reorganizations handle them like transfers.
+- **Justified and finalized:** a link from a justified source backed by at least two thirds of the genesis voting weight (`3 x weight >= 2 x total`) justifies its target. If the target is the source's immediate successor, the source is also finalized. Example: a quorum on genesis -> 12 justifies 12; a quorum on 12 -> 24 then finalizes 12 and justifies 24.
+- **Slashing:** two signed votes by one validator with the same target height (double vote), or where one's heights strictly enclose the other's (surround vote), are evidence. Nodes turn conflicting votes they see into evidence automatically. A block including evidence takes the validator's locked stake: one eighth goes to the miner at normal reward maturity, the rest is burned. New votes from that validator stop counting on that branch; anything it already helped justify or finalize stays. The quorum denominator stays the genesis total, so enough slashed or offline weight stalls finality while mining continues.
+- **Fork choice:** a branch must contain the node's finalized checkpoint. Among those, the branch whose own votes justify the highest checkpoint wins, then the one with the most work. A miner with most of the hashpower therefore cannot switch nodes to a heavier branch that lacks the latest justified checkpoint.
+- **Finalized boundary:** each node keeps its highest finalized checkpoint and never lowers it, even after a reorganization onto a branch whose own votes finalize less. Replaying `ledger.jsonl` (side branches included) rebuilds it after a restart.
+- **Late joiners:** a node whose peer reports a higher finalized checkpoint first fetches a finality certificate (`GetFinality`): the quorum links from genesis to that checkpoint plus the block headers proving each link's ancestry. It verifies the signatures against the genesis validators and raises its boundary before syncing blocks, so it reaches the same boundary even if the blocks that carried the votes were orphaned. A verified certificate is kept in `finality.json`.
+- **Conflicting finality:** if a node ever sees two conflicting finalized checkpoints (at least a third of the weight provably slashable), it stops following new blocks and shows the conflict in the UI. Recovery is a manual decision.
+- **Durability:** a block is validated, then appended and fsynced, then applied. If the write or fsync fails, the node keeps its previous state and refuses further blocks until it restarts; on start an unfinished final record is truncated and complete records are replayed.
+
+Running a validator:
+
+```sh
+ql init --chain-id my-chain --alloc alice=1000 --validator alice=300   # or: ql demo
+ql validator init-journal --wallet alice
+ql serve --stake alice [--mine alice]
+```
+
+The validator votes from the highest justified checkpoint to the next checkpoint once that checkpoint is a block deep. Before signing it checks its journal and its own votes on chain: a new vote must target a checkpoint above every earlier target, from a source no lower than every earlier source, so it can never sign a double or surround vote. After a reorganization it abstains until a later checkpoint is eligible. The signed vote is written and fsynced to the journal (`<data>/validator/`) before it is broadcast, and rebroadcast on restart. The journal is exclusively locked; keep it with the key and never run the same key on two nodes.
+
+Finality makes progress only while at least two thirds of the genesis weight is online and voting and miners include the votes. If voting stalls, mining continues and fork choice falls back to justification and work above the last finalized checkpoint. A miner with most of the hashpower can stall finality by refusing to include votes, but cannot reverse a finalized checkpoint. The web UI's finality panel shows the finalized and justified checkpoints, the weight voted on the current link against the two-thirds mark, each validator, and what this node's validator is doing.
 
 ## Running several nodes
 
@@ -109,17 +145,18 @@ How it works:
 - **Transport security:** TLS 1.3 only, and the only key exchange offered or accepted is X25519MLKEM768 (X25519 combined with FIPS 203 ML-KEM-768), so recorded traffic stays private even against a future quantum computer. A peer without post-quantum support fails the handshake; there is no fallback. Plaintext connections get a TLS alert.
 - **Node identity:** mutual TLS with a self-signed Ed25519 certificate per node, created on first start in `node_identity.json` (mode 0600). The node id is a hash of the certificate. Peers can be pinned by id. Certificate signatures are Ed25519, which is not quantum-safe; that only matters to an attacker with a quantum computer during a live handshake, because the key exchange protects recorded traffic. Rust TLS libraries do not support ML-DSA certificates yet.
 - **Handshake:** peers exchange protocol version, chain id, genesis hash, tip and cumulative work. A mismatch is refused. The callee connects back, pinned to the caller's TLS identity, so gossip flows both ways and the address a node gives must be served by that same node.
-- **Sync:** when a peer reports more cumulative work, the node sends a block locator (recent block ids, then exponentially sparser back to genesis, as Bitcoin does). The peer finds where the chains diverge and streams its main chain from there. Each block is fully validated (proof of work, difficulty, reward, timestamps, every transfer) before it is stored, and the node reorganizes if the peer's branch has more work.
-- **Gossip:** announce-then-fetch. New transfer ids and the tip (with its cumulative work) are announced to every peer except the sender (batched over 100 ms). Peers fetch only transfers they have not seen and sync if behind. Pending transfers are also offered to each newly connected peer and re-offered every maintenance pass (10 s).
+- **Sync:** when a peer reports a better chain (higher justified checkpoint, then more cumulative work) or a higher finalized checkpoint, the node first fetches its finality certificate if needed, then sends a block locator (recent block ids, then exponentially sparser back to genesis, as Bitcoin does). The peer finds where the chains diverge and streams its main chain from there. Each block is fully validated (proof of work, difficulty, reward, timestamps, every transfer) before it is stored, and fork choice decides whether the node switches to the peer's branch.
+- **Gossip:** announce-then-fetch. New transfer, vote and evidence ids and the chain status (tip, work, justified and finalized checkpoints) are announced to every peer except the sender (batched over 100 ms). Peers fetch only transfers they have not seen and sync if behind. Pending transfers are also offered to each newly connected peer and re-offered every maintenance pass (10 s).
 - **Encoding:** ledger objects travel as JSON inside protobuf `bytes`. Receivers recompute every hash and signature from the parsed fields, so the wire encoding cannot change what is valid.
 - **Limits:** 8 MB per message, 1,024 ids per announce, 512 transfers per fetch, 100 blocks per sync request, 32 peers, 32 concurrent requests per connection, 30 s request timeout.
-- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures do not count, since they happen honestly when nodes see transfers in a different order.
+- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures, stale votes and blocks that conflict with a finalized checkpoint do not count, since they happen honestly when nodes see things in a different order or follow different branches. The protocol version is 3.
 
 Not done yet:
 
-- **Final mining algorithm:** SHA-256d alone lets any Bitcoin miner overpower a small chain. Choose merged mining with Bitcoin or RandomX before a public network.
+- **RandomX hardening:** multi-threaded dataset build, building the next epoch's dataset during the 64-block lag, and skipping RandomX checks below a trusted checkpoint to speed up initial sync.
 - **Fees and a fee market** (transfers are free and first-come, first-served).
-- **Proof-of-stake finality layer** (hourly checkpoints).
+- **Validator rotation:** bond and unbond transactions with an unbonding delay, so the validator set can change. The quorum denominator and the safety argument then need per-epoch validator sets, and the delay must exceed the window for detecting misbehaviour.
+- **Certificate size:** a finality certificate carries every header from genesis to the finalized checkpoint, about 100,000 headers a year. A later version should let nodes start from a trusted recent checkpoint.
 - **Protection against cheap deep forks:** a minimum-chain-work threshold and headers-first sync, so a peer cannot make a node store long low-difficulty side branches forked near genesis.
 - **Storage:** every block is kept in memory and replayed on start; it should move to an on-disk index.
 - **Peer discovery** beyond configured and connect-back peers, and persistence of pending transfers.
