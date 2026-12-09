@@ -36,6 +36,28 @@ pub fn debit(balance: u64, amount: u64) -> Option<u64> {
     balance.checked_sub(amount)
 }
 
+/// What a transfer takes from its sender: amount plus fee, `None` on overflow.
+pub fn total_debit(amount: u64, fee: u64) -> Option<u64> {
+    amount.checked_add(fee)
+}
+
+/// Fee for `size` bytes at `rate_per_byte`, `None` on overflow.
+pub fn fee_for(rate_per_byte: u64, size: usize) -> Option<u64> {
+    rate_per_byte.checked_mul(u64::try_from(size).ok()?)
+}
+
+/// Compare two fee rates given as (fee, size in bytes) without rounding.
+/// A zero size counts as one byte.
+pub fn cmp_fee_rate(a: (u64, usize), b: (u64, usize)) -> std::cmp::Ordering {
+    let scaled = |fee: u64, size: usize| fee as u128 * size.max(1) as u128;
+    scaled(a.0, b.1).cmp(&scaled(b.0, a.1))
+}
+
+/// Fee per byte, rounded down (for display and fee suggestions).
+pub fn fee_rate(fee: u64, size: usize) -> u64 {
+    fee / size.max(1) as u64
+}
+
 /// Reward for the next block, given the total already issued (genesis
 /// allocations plus all earlier rewards) and the target block time.
 /// Scales with block time so the emission curve over calendar time matches
@@ -113,6 +135,22 @@ mod tests {
         assert!((8.0..9.0).contains(&tail), "tail starts after {tail} years");
         assert!(generated <= MAX_SUPPLY_UNITS, "curve never overshoots the main supply");
         assert!(generated > MAX_SUPPLY_UNITS / 100 * 98);
+    }
+
+    #[test]
+    fn fee_helpers() {
+        assert_eq!(total_debit(10, 2), Some(12));
+        assert_eq!(total_debit(u64::MAX, 1), None);
+        assert_eq!(fee_for(3, 100), Some(300));
+        assert_eq!(fee_for(u64::MAX, 2), None);
+        use std::cmp::Ordering::*;
+        // 300/100 = 3 per byte beats 590/200 = 2.95 per byte.
+        assert_eq!(cmp_fee_rate((300, 100), (590, 200)), Greater);
+        assert_eq!(cmp_fee_rate((300, 100), (600, 200)), Equal);
+        assert_eq!(cmp_fee_rate((0, 100), (1, 10_000)), Less);
+        assert_eq!(cmp_fee_rate((u64::MAX, 1), (u64::MAX, 2)), Greater, "no overflow");
+        assert_eq!(fee_rate(599, 200), 2);
+        assert_eq!(fee_rate(5, 0), 5);
     }
 
     #[test]

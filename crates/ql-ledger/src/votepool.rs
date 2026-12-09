@@ -107,7 +107,7 @@ impl VotePool {
         }
         ledger.check_vote_on(&ledger.tip_id(), ledger.finality(), &sv)?;
         if self.votes.len() >= MAX_POOL_VOTES {
-            return Err(LedgerError::MempoolFull);
+            return Err(LedgerError::VotePoolFull);
         }
         self.vote_ids.insert(id);
         self.votes.push(sv);
@@ -128,7 +128,7 @@ impl VotePool {
         }
         ledger.check_evidence(&ev)?;
         if self.evidence.len() >= MAX_POOL_EVIDENCE {
-            return Err(LedgerError::MempoolFull);
+            return Err(LedgerError::VotePoolFull);
         }
         self.evidence_ids.insert(id);
         self.evidence.push(ev);

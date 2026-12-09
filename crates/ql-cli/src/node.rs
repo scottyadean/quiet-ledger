@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use ql_core::{Address, Scheme, SignedTransfer, Transfer};
-use ql_ledger::{Allocation, FinalityParams, Genesis, LedgerStore, PowParams, mine_next};
+use ql_ledger::{Allocation, FinalityParams, Genesis, LedgerStore, MempoolLimits, PowParams, mine_next};
 use ql_node::staking::{VoteJournal, journal_path};
 
 use crate::BoxResult;
@@ -35,6 +35,7 @@ pub struct Receipt {
     pub mine_ms: f64,
     pub difficulty: u64,
     pub reward: u64,
+    pub fee: u64,
     pub signature_bytes: usize,
     pub wire_bytes: usize,
 }
@@ -187,46 +188,122 @@ impl Node {
         Ok(LedgerStore::create(self.ledger_path(), genesis)?)
     }
 
+    /// Create this node's ledger from a peer's snapshot at a finalized
+    /// checkpoint (verified against `genesis` before anything is written).
+    pub fn init_from_snapshot(
+        &self,
+        genesis: Genesis,
+        finals: Vec<ql_ledger::FinalHeader>,
+        snap: ql_ledger::Snapshot,
+    ) -> BoxResult<LedgerStore> {
+        let _lock = self.lock()?;
+        if self.is_initialized() {
+            return Err(format!("{} already exists", self.ledger_path().display()).into());
+        }
+        Ok(LedgerStore::create_from_snapshot(self.ledger_path(), genesis, finals, snap)?)
+    }
+
+    /// Replay the whole ledger from genesis, ignoring the snapshot, and
+    /// compare with opening from the snapshot. Returns a short report.
+    pub fn verify(&self) -> BoxResult<String> {
+        let _lock = self.lock()?;
+        let full = LedgerStore::open_full_replay(self.ledger_path())?;
+        let fast = LedgerStore::open(self.ledger_path())?;
+        let fingerprint = |s: &LedgerStore| {
+            let l = s.ledger();
+            (l.tip_id(), l.tip_state_root(), l.boundary())
+        };
+        if fingerprint(&full) != fingerprint(&fast) {
+            return Err(format!(
+                "snapshot path disagrees with a full replay (full: height {}, finalized #{}; snapshot: height {}, finalized #{})",
+                full.ledger().height(),
+                full.ledger().boundary().height,
+                fast.ledger().height(),
+                fast.ledger().boundary().height
+            )
+            .into());
+        }
+        Ok(format!(
+            "ok: a full replay from genesis matches ({}): height {}, finalized #{}, state root {}...",
+            fast.open_note().unwrap_or("opened"),
+            full.ledger().height(),
+            full.ledger().boundary().height,
+            &hex::encode(full.ledger().tip_state_root())[..16]
+        ))
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.ledger_path().exists()
     }
 
-    /// Open the ledger, replaying and verifying it from genesis.
+    /// Open the ledger for reading (safe while a node runs: writes nothing).
     pub fn open(&self) -> BoxResult<LedgerStore> {
-        if !self.is_initialized() {
-            return Err(format!("no ledger at {} (run `ql init` or `ql demo`)", self.ledger_path().display()).into());
-        }
+        self.check_initialized()?;
+        Ok(LedgerStore::open_read_only(self.ledger_path())?)
+    }
+
+    /// Open the ledger to add blocks. The caller must hold `lock()`.
+    pub fn open_writable(&self, _lock: &DataLock) -> BoxResult<LedgerStore> {
+        self.check_initialized()?;
         Ok(LedgerStore::open(self.ledger_path())?)
     }
 
+    fn check_initialized(&self) -> BoxResult<()> {
+        if !self.is_initialized() {
+            return Err(format!("no ledger at {} (run `ql init` or `ql demo`)", self.ledger_path().display()).into());
+        }
+        Ok(())
+    }
+
+    /// `fee` if given, otherwise the fee for a transfer from wallet `from`
+    /// at `rate_per_byte` (its size is known before signing).
+    pub fn fee_or_default(&self, from: &str, chain_id: &str, fee: Option<u64>, rate_per_byte: u64) -> BoxResult<u64> {
+        match fee {
+            Some(f) => Ok(f),
+            None => Ok(default_fee(self.wallet(from)?.scheme, chain_id, rate_per_byte)),
+        }
+    }
+
     /// Unlock the named wallet and sign a transfer. The key never leaves this process.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_transfer(
         &self,
         from: &str,
         password: &str,
         recipient: Address,
         amount: u64,
+        fee: u64,
         chain_id: &str,
         nonce: u64,
     ) -> BoxResult<(SignedTransfer, f64)> {
         let wallet = self.wallet(from)?;
         let kp = wallet.unlock(password)?;
-        let t = Transfer::new(chain_id, wallet.address, recipient, amount, nonce);
+        let t = Transfer::new(chain_id, wallet.address, recipient, amount, fee, nonce);
         let (signed, sign_ms) = timed(|| SignedTransfer::sign(t, &kp));
         Ok((signed?, sign_ms))
     }
 
     /// Without a running node: sign a transfer and mine it into the next block
-    /// here, paying the block reward to `miner` (default: the sender).
-    pub fn transfer(&self, from: &str, password: &str, to: &str, amount: u64, miner: Option<&str>) -> BoxResult<Receipt> {
-        let _lock = self.lock()?;
+    /// here, paying the block reward and fee to `miner` (default: the sender).
+    /// The fee defaults to the standard minimum relay fee.
+    pub fn transfer(
+        &self,
+        from: &str,
+        password: &str,
+        to: &str,
+        amount: u64,
+        fee: Option<u64>,
+        miner: Option<&str>,
+    ) -> BoxResult<Receipt> {
+        let lock = self.lock()?;
         let sender = self.wallet(from)?.address;
         let recipient = self.resolve(to)?;
         let miner = miner.map(|m| self.resolve(m)).transpose()?.unwrap_or(sender);
-        let mut store = self.open()?;
+        let mut store = self.open_writable(&lock)?;
         let ledger = store.ledger();
         let (chain_id, nonce) = (ledger.chain_id().to_string(), ledger.next_nonce(&sender));
-        let (signed, sign_ms) = self.sign_transfer(from, password, recipient, amount, &chain_id, nonce)?;
+        let fee = self.fee_or_default(from, &chain_id, fee, MempoolLimits::DEFAULT.min_fee_per_byte)?;
+        let (signed, sign_ms) = self.sign_transfer(from, password, recipient, amount, fee, &chain_id, nonce)?;
         let (signature_bytes, wire_bytes, tx_id) = (signed.signature.len(), signed.wire_size(), hex::encode(signed.id()));
         let (block, mine_ms) = timed(|| mine_next(store.ledger(), vec![signed], miner, now_secs()));
         let block = block?;
@@ -238,6 +315,7 @@ impl Node {
             mine_ms,
             difficulty: block.header.difficulty,
             reward: block.header.reward,
+            fee,
             signature_bytes,
             wire_bytes,
         };
@@ -257,6 +335,11 @@ impl Node {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+/// Fee for a transfer signed with `scheme` on `chain_id` at `rate_per_byte`.
+pub fn default_fee(scheme: Scheme, chain_id: &str, rate_per_byte: u64) -> u64 {
+    ql_core::supply::fee_for(rate_per_byte, SignedTransfer::estimated_wire_size(scheme, chain_id)).unwrap_or(u64::MAX)
 }
 
 /// Parse `name=amount` or `address=amount`.
@@ -317,7 +400,9 @@ pub fn run_demo(node: &Node, scheme: Scheme, password: &str, pow: PowParams) -> 
         pow,
         finality: DEMO_FINALITY,
     })?;
-    node.transfer("alice", password, "bob", 10, None)
+    // Mined right here, so no relay minimum applies: the demo keeps its
+    // 90 / 10 split and pays no fee.
+    node.transfer("alice", password, "bob", 10, Some(0), None)
 }
 
 #[cfg(test)]
@@ -367,10 +452,10 @@ pub(crate) mod tests {
     fn transfer_errors_surface() {
         let dir = tempfile::tempdir().unwrap();
         let n = demo(dir.path());
-        assert!(n.transfer("bob", PW, "alice", 11, None).unwrap_err().to_string().contains("insufficient"));
-        assert!(n.transfer("carol", PW, "alice", 1, None).is_err());
-        assert!(n.transfer("../alice", PW, "bob", 1, None).is_err());
-        let r = n.transfer("bob", PW, "alice", 10, Some("alice")).unwrap();
+        assert!(n.transfer("bob", PW, "alice", 11, Some(0), None).unwrap_err().to_string().contains("insufficient"));
+        assert!(n.transfer("carol", PW, "alice", 1, Some(0), None).is_err());
+        assert!(n.transfer("../alice", PW, "bob", 1, Some(0), None).is_err());
+        let r = n.transfer("bob", PW, "alice", 10, Some(0), Some("alice")).unwrap();
         assert_eq!(r.height, 2);
         assert_eq!(n.open().unwrap().ledger().height(), 2);
     }
@@ -379,7 +464,7 @@ pub(crate) mod tests {
     fn wrong_password_cannot_spend() {
         let dir = tempfile::tempdir().unwrap();
         let n = demo(dir.path());
-        let err = n.transfer("alice", "not-the-password", "bob", 1, None).unwrap_err().to_string();
+        let err = n.transfer("alice", "not-the-password", "bob", 1, Some(0), None).unwrap_err().to_string();
         assert!(err.contains("wrong password"), "{err}");
         assert_eq!(n.open().unwrap().ledger().height(), 1);
     }
@@ -415,10 +500,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = demo(dir.path());
         let held = n.lock().unwrap();
-        let err = n.transfer("alice", PW, "bob", 1, None).unwrap_err().to_string();
+        let err = n.transfer("alice", PW, "bob", 1, Some(0), None).unwrap_err().to_string();
         assert!(err.contains("--node"), "{err}");
         drop(held);
-        n.transfer("alice", PW, "bob", 1, None).unwrap();
+        n.transfer("alice", PW, "bob", 1, Some(0), None).unwrap();
     }
 
     #[test]
@@ -437,7 +522,7 @@ pub(crate) mod tests {
             finality: DEMO_FINALITY,
         })
         .unwrap();
-        let err = n.transfer("a", PW, "b", 1, None).unwrap_err().to_string();
+        let err = n.transfer("a", PW, "b", 1, Some(0), None).unwrap_err().to_string();
         assert!(err.contains("not allowed"), "{err}");
     }
 }

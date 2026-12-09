@@ -12,15 +12,17 @@
 //! `prepare` runs every check without changing anything, and `commit`
 //! stores the block and runs fork choice.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use ql_core::supply::{block_reward, credit, debit, within_cap};
+use serde::{Deserialize, Serialize};
+
+use ql_core::supply::{block_reward, credit, debit, total_debit, within_cap};
 use ql_core::{Address, SignedTransfer, TxKind};
 
 use crate::block::{
-    Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_VOTES, evidence_root,
-    transfers_root, votes_root,
+    Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_TRANSFER_BYTES, MAX_BLOCK_VOTES,
+    evidence_root, transfer_bytes, transfer_fees, transfers_root, votes_root,
 };
 use crate::error::LedgerError;
 use crate::finality::{
@@ -32,8 +34,10 @@ use crate::pow::{
     seed_height, seed_key,
 };
 use crate::randomx::Seed;
+use crate::snapshot::Snapshot;
+use crate::state::state_root;
 
-/// Most transfers in one block (a fixed cap until a fee market exists).
+/// Most transfers in one block (alongside `MAX_BLOCK_TRANSFER_BYTES`).
 pub const MAX_BLOCK_TRANSFERS: usize = 256;
 
 /// Whether `apply_transfer_rules` verifies the signature. Blocks and the
@@ -72,8 +76,9 @@ pub(crate) fn apply_transfer_rules(
     if t.nonce != sender.next_nonce {
         return Err(LedgerError::BadNonce { expected: sender.next_nonce, got: t.nonce });
     }
-    let new_sender_balance = debit(sender.balance, t.amount)
-        .ok_or(LedgerError::InsufficientFunds { balance: sender.balance, amount: t.amount })?;
+    let spend = total_debit(t.amount, t.fee).ok_or(LedgerError::BalanceOverflow)?;
+    let new_sender_balance =
+        debit(sender.balance, spend).ok_or(LedgerError::InsufficientFunds { balance: sender.balance, amount: spend })?;
     let recipient = lookup(&t.recipient);
     let new_recipient_balance = credit(recipient.balance, t.amount).ok_or(LedgerError::BalanceOverflow)?;
     // Signature last: it is by far the most expensive check.
@@ -85,9 +90,20 @@ pub(crate) fn apply_transfer_rules(
     Ok(())
 }
 
+/// Consensus limits on a block's transfers: count and total bytes.
+fn check_transfer_limits(transfers: &[SignedTransfer]) -> Result<(), LedgerError> {
+    if transfers.len() > MAX_BLOCK_TRANSFERS {
+        return Err(LedgerError::TooManyTransfers);
+    }
+    if transfer_bytes(transfers) > MAX_BLOCK_TRANSFER_BYTES {
+        return Err(LedgerError::TooManyTransferBytes);
+    }
+    Ok(())
+}
+
 /// Per-account state: spendable balance, the next expected transaction
 /// number, and coins locked as genesis voting stake.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub balance: u64,
     pub next_nonce: u64,
@@ -108,9 +124,42 @@ pub enum AddOutcome {
     SideBranch,
 }
 
+/// Where a block's record sits in the ledger file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordLocation {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// What the ledger keeps in memory for a finalized active-chain block below
+/// the boundary once its body leaves memory: enough for difficulty, time,
+/// RandomX seed, maturity and certificate rules. The body stays on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalHeader {
+    pub header: BlockHeader,
+    pub cumulative_work: u128,
+    pub generated: u64,
+    #[serde(with = "ql_core::hex_bytes")]
+    pub pow_hash: Vec<u8>,
+    /// Block reward plus slashing share, paid to the miner at maturity.
+    pub payout: u64,
+    /// The body's record in the ledger file; `None` on a node that started
+    /// from a snapshot and never had the body.
+    pub location: Option<RecordLocation>,
+}
+
+/// Header-level facts about a stored block, whether its body is in memory or not.
+#[derive(Debug, Clone, Copy)]
+struct Meta<'a> {
+    header: &'a BlockHeader,
+    cumulative_work: u128,
+    generated: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     block: Block,
+    location: Option<RecordLocation>,
     cumulative_work: u128,
     /// Total coins issued up to and including this block (allocations included).
     generated: u64,
@@ -137,6 +186,12 @@ impl Prepared {
         self.id
     }
 
+    /// Record where the store wrote this block, so its body can be read
+    /// back once it leaves memory.
+    pub fn set_location(&mut self, location: RecordLocation) {
+        self.entry.location = Some(location);
+    }
+
     pub fn block(&self) -> &Block {
         &self.entry.block
     }
@@ -152,6 +207,14 @@ pub struct Ledger {
     validators: ValidatorSet,
     genesis_finality: Arc<FinalityState>,
     entries: HashMap<BlockId, Entry>,
+    /// Finalized active-chain blocks whose bodies left memory: index i holds
+    /// height i + 1, for heights 1..=finals.len().
+    finals: Vec<FinalHeader>,
+    final_index: HashMap<BlockId, u64>,
+    /// The pruned parent of the boundary block, with its finality state: the
+    /// state a snapshot at the boundary builds on, and the one pruned block
+    /// a new block (the restored boundary block) may build on.
+    base: Option<(BlockId, Arc<FinalityState>)>,
     /// Active chain block ids; index i holds height i + 1.
     main: Vec<BlockId>,
     accounts: BTreeMap<Address, Account>,
@@ -234,6 +297,9 @@ impl Ledger {
             boundary: genesis_finality.finalized,
             genesis_finality,
             entries: HashMap::new(),
+            finals: Vec::new(),
+            final_index: HashMap::new(),
+            base: None,
             main: Vec::new(),
             accounts,
             undo: HashMap::new(),
@@ -276,7 +342,52 @@ impl Ledger {
 
     /// Total difficulty of the active chain.
     pub fn cumulative_work(&self) -> u128 {
-        self.main.last().map_or(0, |id| self.entries[id].cumulative_work)
+        self.main.last().and_then(|id| self.meta(id)).map_or(0, |m| m.cumulative_work)
+    }
+
+    /// Header facts for a stored block (in memory or pruned to a `FinalHeader`).
+    fn meta(&self, id: &BlockId) -> Option<Meta<'_>> {
+        if let Some(e) = self.entries.get(id) {
+            return Some(Meta { header: &e.block.header, cumulative_work: e.cumulative_work, generated: e.generated });
+        }
+        let f = &self.finals[(*self.final_index.get(id)? - 1) as usize];
+        Some(Meta { header: &f.header, cumulative_work: f.cumulative_work, generated: f.generated })
+    }
+
+    /// Active-chain block id at `height` (genesis for 0).
+    pub fn id_at(&self, height: u64) -> Option<BlockId> {
+        if height == 0 {
+            return Some(self.genesis_id);
+        }
+        self.main.get(usize::try_from(height - 1).ok()?).copied()
+    }
+
+    /// Active-chain header at `height`, whether or not its body is in memory.
+    pub fn header_at(&self, height: u64) -> Option<&BlockHeader> {
+        self.meta(&self.id_at(height)?).map(|m| m.header)
+    }
+
+    /// Finalized headers whose bodies left memory (heights 1..=len).
+    pub fn final_headers(&self) -> &[FinalHeader] {
+        &self.finals
+    }
+
+    /// Where the body of the active-chain block at `height` is on disk.
+    pub fn location_at(&self, height: u64) -> Option<RecordLocation> {
+        let id = self.id_at(height)?;
+        match self.entries.get(&id) {
+            Some(e) => e.location,
+            None => self.finals.get(usize::try_from(height.checked_sub(1)?).ok()?)?.location,
+        }
+    }
+
+    /// Miner and maturity payout of the active-chain block at `height`.
+    fn payout_at(&self, height: u64) -> Option<(Address, u64)> {
+        let id = self.id_at(height)?;
+        match self.entries.get(&id) {
+            Some(e) => Some((e.block.header.miner, self.miner_payout(&e.block))),
+            None => self.finals.get(usize::try_from(height - 1).ok()?).map(|f| (f.header.miner, f.payout)),
+        }
     }
 
     /// Coins issued so far on the active chain, including immature rewards.
@@ -285,21 +396,21 @@ impl Ledger {
     }
 
     fn generated_at(&self, id: &BlockId) -> u64 {
-        self.entries.get(id).map_or_else(|| self.genesis.allocated(), |e| e.generated)
+        self.meta(id).map_or_else(|| self.genesis.allocated(), |m| m.generated)
     }
 
-    /// Active-chain blocks in order.
+    /// Active-chain blocks whose bodies are in memory, in order (those
+    /// above the finalized headers; older bodies are on disk).
     pub fn blocks(&self) -> Vec<&Block> {
-        self.main.iter().map(|id| &self.entries[id].block).collect()
+        self.main.iter().filter_map(|id| self.entries.get(id).map(|e| &e.block)).collect()
     }
 
-    /// Active-chain block at `height` (1-based).
+    /// Active-chain block at `height` (1-based), if its body is in memory.
     pub fn block_at(&self, height: u64) -> Option<&Block> {
-        let i = usize::try_from(height.checked_sub(1)?).ok()?;
-        self.main.get(i).map(|id| &self.entries[id].block)
+        self.id_at(height).and_then(|id| self.entries.get(&id)).map(|e| &e.block)
     }
 
-    /// A stored block by id (any branch).
+    /// A stored block by id (any branch), if its body is in memory.
     pub fn block(&self, id: &BlockId) -> Option<&Block> {
         self.entries.get(id).map(|e| &e.block)
     }
@@ -309,18 +420,20 @@ impl Ledger {
         if *id == self.genesis_id {
             return Some(0);
         }
-        let e = self.entries.get(id)?;
-        let h = e.block.height();
-        (self.block_at(h).map(Block::id) == Some(*id)).then_some(h)
+        if let Some(h) = self.final_index.get(id) {
+            return Some(*h);
+        }
+        let h = self.entries.get(id)?.block.height();
+        (self.id_at(h) == Some(*id)).then_some(h)
     }
 
     pub fn contains(&self, id: &BlockId) -> bool {
-        *id == self.genesis_id || self.entries.contains_key(id)
+        *id == self.genesis_id || self.entries.contains_key(id) || self.final_index.contains_key(id)
     }
 
-    /// Number of stored blocks, including side branches.
+    /// Number of stored blocks, including side branches and finalized headers.
     pub fn stored_blocks(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.finals.len()
     }
 
     pub fn accounts(&self) -> &BTreeMap<Address, Account> {
@@ -349,10 +462,10 @@ impl Ledger {
         block.evidence.iter().map(|ev| slash_reward(self.validators.weight(&ev.validator()))).sum()
     }
 
-    /// Everything a block pays its miner at maturity: the block reward plus
-    /// its share of any stake the block slashed.
+    /// Everything a block pays its miner at maturity: the block reward, its
+    /// transfers' fees, and its share of any stake the block slashed.
     fn miner_payout(&self, block: &Block) -> u64 {
-        block.header.reward.saturating_add(self.slash_payout(block))
+        block.header.reward.saturating_add(transfer_fees(&block.transfers)).saturating_add(self.slash_payout(block))
     }
 
     /// Rewards mined but not yet credited, per miner address.
@@ -360,8 +473,8 @@ impl Ledger {
         let mut out = BTreeMap::new();
         let first = self.height().saturating_sub(COINBASE_MATURITY) + 1;
         for h in first..=self.height() {
-            let block = self.block_at(h).expect("height on active chain");
-            *out.entry(block.header.miner).or_default() += self.miner_payout(block);
+            let (miner, payout) = self.payout_at(h).expect("height on active chain");
+            *out.entry(miner).or_default() += payout;
         }
         out
     }
@@ -372,10 +485,10 @@ impl Ledger {
         let mut out = Vec::with_capacity(n);
         let mut cur = *id;
         while out.len() < n {
-            match self.entries.get(&cur) {
-                Some(e) => {
-                    out.push(Point { timestamp: e.block.header.timestamp, cumulative_work: e.cumulative_work });
-                    cur = prev_of(&e.block);
+            match self.meta(&cur) {
+                Some(m) => {
+                    out.push(Point { timestamp: m.header.timestamp, cumulative_work: m.cumulative_work });
+                    cur = prev_id(m.header);
                 }
                 None => {
                     out.push(Point { timestamp: self.genesis.timestamp, cumulative_work: 0 });
@@ -391,19 +504,19 @@ impl Ledger {
     fn ancestor_at(&self, id: &BlockId, height: u64) -> BlockId {
         let mut cur = *id;
         loop {
-            let Some(e) = self.entries.get(&cur) else { return self.genesis_id };
-            if e.block.height() <= height {
+            let Some(m) = self.meta(&cur) else { return self.genesis_id };
+            if m.header.height <= height {
                 return cur;
             }
             if self.main_height_of(&cur).is_some() {
-                return self.block_at(height).map_or(self.genesis_id, Block::id);
+                return self.id_at(height).unwrap_or(self.genesis_id);
             }
-            cur = prev_of(&e.block);
+            cur = prev_id(m.header);
         }
     }
 
     fn height_of(&self, id: &BlockId) -> u64 {
-        self.entries.get(id).map_or(0, |e| e.block.height())
+        self.meta(id).map_or(0, |m| m.header.height)
     }
 
     /// True if the block `id` has `c` in its ancestry (or is `c`).
@@ -425,7 +538,10 @@ impl Ledger {
 
     /// RandomX hash of a stored block, as computed when it was validated.
     pub fn pow_hash_of(&self, id: &BlockId) -> Option<[u8; 32]> {
-        self.entries.get(id).map(|e| e.pow_hash)
+        match self.entries.get(id) {
+            Some(e) => Some(e.pow_hash),
+            None => self.finals[(*self.final_index.get(id)? - 1) as usize].pow_hash.as_slice().try_into().ok(),
+        }
     }
 
     /// Difficulty a child of `parent` must have.
@@ -446,7 +562,13 @@ impl Ledger {
 
     /// Finality as seen by the branch ending at `id`.
     pub fn finality_at(&self, id: &BlockId) -> &FinalityState {
-        self.entries.get(id).map_or(&self.genesis_finality, |e| &e.finality)
+        if let Some(e) = self.entries.get(id) {
+            return &e.finality;
+        }
+        match &self.base {
+            Some((base, f)) if base == id => f,
+            _ => &self.genesis_finality,
+        }
     }
 
     /// Finality as seen by the active chain.
@@ -530,23 +652,15 @@ impl Ledger {
         if let Some(c) = &self.external_cert {
             return (**c).clone();
         }
-        let b = self.boundary;
-        let Some(&next) = self.finalizer.get(&b) else {
-            return FinalityCertificate { links: Vec::new(), headers: Vec::new() };
+        let links = cert_chain(self.boundary, &self.justifier, &self.finalizer, |s, t| self.link_votes(s, t));
+        let Some(next) = links.last().map(|l| l.target) else {
+            return FinalityCertificate { links, headers: Vec::new() };
         };
-        let mut links = vec![CertLink { source: b, target: next, votes: self.link_votes(&b, &next) }];
-        let mut cur = b;
-        while cur.height > 0 {
-            let Some(&source) = self.justifier.get(&cur) else { break };
-            links.push(CertLink { source, target: cur, votes: self.link_votes(&source, &cur) });
-            cur = source;
-        }
-        links.reverse();
         let mut headers = Vec::with_capacity(next.height as usize);
         let mut id = next.id;
-        while let Some(e) = self.entries.get(&id) {
-            headers.push(e.block.header.clone());
-            id = prev_of(&e.block);
+        while let Some(m) = self.meta(&id) {
+            headers.push(m.header.clone());
+            id = prev_id(m.header);
         }
         headers.reverse();
         FinalityCertificate { links, headers }
@@ -582,6 +696,7 @@ impl Ledger {
         self.boundary = f;
         self.external_cert = Some(Arc::new(cert));
         self.adopt_boundary_branch();
+        self.prune_to_boundary();
         Ok(true)
     }
 
@@ -596,7 +711,66 @@ impl Ledger {
         }
         self.boundary = f;
         self.external_cert = None;
+        self.prune_to_boundary();
         Ok(())
+    }
+
+    /// Move finalized active-chain blocks strictly below the boundary out of
+    /// memory (keeping `FinalHeader`s; bodies stay on disk, so a ledger
+    /// without a store keeps them), drop stored
+    /// blocks that can never become active (their branch does not contain
+    /// the boundary), and drop votes no certificate needs. Does nothing
+    /// while the active chain does not contain the boundary block.
+    fn prune_to_boundary(&mut self) {
+        let b = self.boundary;
+        if !self.entries.contains_key(&b.id) || !self.descends_from(&self.tip_id(), &b) {
+            return;
+        }
+        let doomed: Vec<BlockId> = self
+            .entries
+            .iter()
+            .filter(|(id, e)| {
+                let h = e.block.height();
+                if h <= b.height { self.main_height_of(id) != Some(h) } else { !self.descends_from(id, &b) }
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in doomed {
+            self.entries.remove(&id);
+            self.undo.remove(&id);
+        }
+        let base_id = self.id_at(b.height - 1).expect("boundary parent on the active chain");
+        let base_finality = match self.entries.get(&base_id) {
+            Some(e) => Arc::clone(&e.finality),
+            None => Arc::new(self.finality_at(&base_id).clone()),
+        };
+        self.base = Some((base_id, base_finality));
+        for h in self.finals.len() as u64 + 1..b.height {
+            let id = self.main[(h - 1) as usize];
+            // Only bodies a store has written can leave memory.
+            if self.entries.get(&id).is_none_or(|e| e.location.is_none()) {
+                break;
+            }
+            let e = self.entries.remove(&id).expect("checked above");
+            self.undo.remove(&id);
+            let payout = self.miner_payout(&e.block);
+            self.finals.push(FinalHeader {
+                header: e.block.header,
+                cumulative_work: e.cumulative_work,
+                generated: e.generated,
+                pow_hash: e.pow_hash.to_vec(),
+                payout,
+                location: e.location,
+            });
+            self.final_index.insert(id, h);
+        }
+        let needed: HashSet<(Checkpoint, Checkpoint)> = self
+            .justifier
+            .iter()
+            .map(|(t, s)| (*s, *t))
+            .chain(self.finalizer.iter().map(|(s, t)| (*s, *t)))
+            .collect();
+        self.link_votes.retain(|link, _| link.1.height > b.height || needed.contains(link));
     }
 
     /// If the active chain does not contain the boundary, switch to the best
@@ -616,6 +790,169 @@ impl Ledger {
         }
     }
 
+    // ---- snapshots ----
+
+    /// Record where a stored block's body was written (a store joining from
+    /// a snapshot writes the boundary block after restoring it).
+    pub(crate) fn set_location(&mut self, id: &BlockId, location: RecordLocation) {
+        if let Some(e) = self.entries.get_mut(id) {
+            e.location = Some(location);
+        } else if let Some(h) = self.final_index.get(id) {
+            self.finals[(*h - 1) as usize].location = Some(location);
+        }
+    }
+
+    /// Lowest active-chain height whose body this node has (1 for a full
+    /// history; higher for a node that joined from a snapshot).
+    pub fn history_from(&self) -> u64 {
+        self.finals.iter().position(|f| f.location.is_some()).unwrap_or(self.finals.len()) as u64 + 1
+    }
+
+    /// Lowest ledger-file offset among stored blocks above the boundary:
+    /// where a restart from a snapshot must start replaying.
+    pub fn replay_offset(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| **id != self.boundary.id)
+            .filter_map(|(_, e)| e.location.map(|l| l.offset))
+            .min()
+    }
+
+    /// Everything a snapshot at the boundary needs that the ledger holds;
+    /// the store adds the bodies of the recent finalized blocks. `None`
+    /// until the boundary block is stored, on the active chain, and its
+    /// parent pruned.
+    pub fn snapshot_state(&self, replay_from: u64) -> Option<Snapshot> {
+        let b = self.boundary;
+        let (base_id, base_finality) = self.base.as_ref()?;
+        let boundary = self.entries.get(&b.id)?;
+        if prev_of(&boundary.block) != *base_id || !self.descends_from(&self.tip_id(), &b) {
+            return None;
+        }
+        // Accounts after B's parent: undo the active chain from the tip down to B.
+        let mut accounts = self.accounts.clone();
+        for h in (b.height..=self.height()).rev() {
+            for (addr, prev) in self.undo.get(&self.main[(h - 1) as usize])? {
+                match prev {
+                    Some(a) => accounts.insert(*addr, *a),
+                    None => accounts.remove(addr),
+                };
+            }
+        }
+        let next = self.finalizer.get(&b).copied()?;
+        let above = (b.height + 1..=next.height).map(|h| self.header_at(h).cloned()).collect::<Option<Vec<_>>>()?;
+        let mut links: Vec<CertLink> = self
+            .justifier
+            .iter()
+            .map(|(t, s)| (*s, *t))
+            .chain(self.finalizer.iter().map(|(s, t)| (*s, *t)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|(source, target)| CertLink { source, target, votes: self.link_votes(&source, &target) })
+            .collect();
+        links.sort_by_key(|l| (l.target.height, l.source.height));
+        Some(Snapshot {
+            genesis_id: self.genesis_id,
+            boundary: b,
+            accounts: accounts.into_iter().filter(|(_, a)| *a != Account::default()).collect(),
+            finality: (**base_finality).clone(),
+            recent: Vec::new(),
+            above,
+            links,
+            justifier: self.justifier.iter().map(|(t, s)| (*t, *s)).collect(),
+            finalizer: self.finalizer.iter().map(|(s, t)| (*s, *t)).collect(),
+            boundary_location: boundary.location,
+            replay_from,
+        })
+    }
+
+    /// Rebuild a ledger at a snapshot's boundary B from the finalized headers
+    /// 1..B-1 and the snapshot, without replaying older blocks. Checks the
+    /// header chain, the recent bodies, the state root, and (when
+    /// `check_certificate`, for snapshots from a peer) that the quorum links
+    /// prove B finalized. B itself is then validated and applied like any
+    /// block. Blocks above B are added afterwards as usual.
+    pub fn restore(
+        genesis: Genesis,
+        mut finals: Vec<FinalHeader>,
+        snap: &Snapshot,
+        check_certificate: bool,
+    ) -> Result<Ledger, LedgerError> {
+        let bad = |m: &str| LedgerError::Corrupt { line: 0, msg: format!("snapshot: {m}") };
+        let mut l = Ledger::new(genesis)?;
+        if snap.genesis_id != l.genesis_id {
+            return Err(bad("belongs to another genesis"));
+        }
+        let b = snap.boundary;
+        if b.height == 0 || finals.len() as u64 != b.height - 1 {
+            return Err(bad("finalized headers do not end just below the boundary"));
+        }
+        check_final_chain(&l.genesis, l.genesis_id, &finals)?;
+        let block = snap.boundary_block().ok_or_else(|| bad("no boundary block"))?.clone();
+        if block.id() != b.id || prev_of(&block) != finals.last().map_or(l.genesis_id, |f| f.header.id()) {
+            return Err(bad("boundary block does not follow the headers"));
+        }
+        let first = b.height.saturating_sub(COINBASE_MATURITY).max(1);
+        if snap.recent.len() as u64 != b.height - first + 1 {
+            return Err(bad("wrong number of recent bodies"));
+        }
+        for (i, body) in snap.recent.iter().enumerate() {
+            let h = first + i as u64;
+            if !body.body_matches_header() {
+                return Err(bad("recent body does not match its header"));
+            }
+            if h < b.height {
+                if body.header != finals[(h - 1) as usize].header {
+                    return Err(bad("recent body is not on the finalized chain"));
+                }
+                finals[(h - 1) as usize].payout = l.miner_payout(body);
+            }
+        }
+        if check_certificate {
+            let link_votes: HashMap<(Checkpoint, Checkpoint), Vec<SignedVote>> =
+                snap.links.iter().map(|lk| ((lk.source, lk.target), lk.votes.clone())).collect();
+            let justifier: HashMap<_, _> = snap.justifier.iter().copied().collect();
+            let finalizer: HashMap<_, _> = snap.finalizer.iter().copied().collect();
+            let links = cert_chain(b, &justifier, &finalizer, |s, t| link_votes.get(&(*s, *t)).cloned().unwrap_or_default());
+            let mut headers: Vec<BlockHeader> = finals.iter().map(|f| f.header.clone()).collect();
+            headers.push(block.header.clone());
+            headers.extend(snap.above.iter().cloned());
+            let cert = FinalityCertificate { links, headers };
+            if cert.verify(&l.genesis, l.genesis_id, &l.validators)? != b {
+                return Err(bad("certificate does not finalize the boundary"));
+            }
+        }
+        let accounts: BTreeMap<Address, Account> = snap.accounts.iter().copied().collect();
+        if state_root(&accounts, &snap.finality) != block.header.state_root {
+            return Err(LedgerError::BadStateRoot);
+        }
+
+        for (i, f) in finals.iter().enumerate() {
+            let id = f.header.id();
+            l.final_index.insert(id, i as u64 + 1);
+            l.main.push(id);
+        }
+        let base_id = l.main.last().copied().unwrap_or(l.genesis_id);
+        l.finals = finals;
+        l.accounts = accounts;
+        l.base = Some((base_id, Arc::new(snap.finality.clone())));
+        for lk in &snap.links {
+            let votes = l.link_votes.entry((lk.source, lk.target)).or_default();
+            for sv in &lk.votes {
+                votes.insert(sv.vote.validator, sv.clone());
+            }
+        }
+        l.justifier = snap.justifier.iter().copied().collect();
+        l.finalizer = snap.finalizer.iter().copied().collect();
+        let mut prepared = l.prepare(block, None)?;
+        if let Some(loc) = snap.boundary_location {
+            prepared.set_location(loc);
+        }
+        l.commit(prepared)?;
+        l.boundary = b;
+        Ok(l)
+    }
+
     // ---- building blocks ----
 
     /// Unmined header for a child of `parent` (nonce 0) committing to the given body.
@@ -628,9 +965,10 @@ impl Ledger {
         votes: &[SignedVote],
         evidence: &[SlashEvidence],
     ) -> BlockHeader {
+        let height = self.height_of(parent) + 1;
         BlockHeader {
             version: HEADER_VERSION,
-            height: self.height_of(parent) + 1,
+            height,
             prev_id: parent.to_vec(),
             timestamp,
             difficulty: self.difficulty_after(parent),
@@ -639,7 +977,32 @@ impl Ledger {
             transfers_root: transfers_root(transfers),
             votes_root: votes_root(votes),
             evidence_root: evidence_root(evidence),
+            state_root: if self.genesis.finality.is_checkpoint(height) { self.state_root_after(parent) } else { Vec::new() },
             nonce: 0,
+        }
+    }
+
+    /// State root of the active chain's tip state.
+    pub fn tip_state_root(&self) -> Vec<u8> {
+        state_root(&self.accounts, self.finality())
+    }
+
+    /// State root after `parent` on its own branch. Cheap for the tip; for
+    /// another block it rebuilds that branch's state on a copy of the ledger
+    /// (tests and side-branch tools only; miners build on the tip).
+    pub fn state_root_after(&self, parent: &BlockId) -> Vec<u8> {
+        if *parent == self.tip_id() {
+            return self.tip_state_root();
+        }
+        // Pruned history has no undo data, and no valid block can build on it.
+        let pruned = self.final_index.contains_key(parent) || (*parent == self.genesis_id && !self.finals.is_empty());
+        if pruned {
+            return Vec::new();
+        }
+        let mut copy = self.clone();
+        match copy.reorganize_to(*parent) {
+            Ok(_) => copy.tip_state_root(),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -654,9 +1017,7 @@ impl Ledger {
         evidence: &[SlashEvidence],
         now: u64,
     ) -> Result<BlockHeader, LedgerError> {
-        if transfers.len() > MAX_BLOCK_TRANSFERS {
-            return Err(LedgerError::TooManyTransfers);
-        }
+        check_transfer_limits(transfers)?;
         let mut overlay = BTreeMap::new();
         for st in transfers {
             apply_transfer_rules(&self.genesis, &mut overlay, &|a| self.account(a), st, SignatureCheck::AlreadyVerified)?;
@@ -697,11 +1058,23 @@ impl Ledger {
         let (parent_height, parent_work) = if parent == self.genesis_id {
             (0, 0)
         } else {
-            let p = self.entries.get(&parent).ok_or(LedgerError::UnknownParent)?;
-            if p.invalid {
-                return Err(LedgerError::InvalidParent);
+            if self.final_index.contains_key(&parent) {
+                // Bodies leave memory only below the boundary, so a new child of
+                // such a block would replace finalized history; the only
+                // exception is the boundary block itself when restoring a snapshot.
+                let is_base = self.base.as_ref().is_some_and(|(b, _)| *b == parent);
+                if !is_base || (self.contains(&self.boundary.id) && self.boundary.height > 0) {
+                    return Err(LedgerError::ConflictsWithFinalized);
+                }
+                let m = self.meta(&parent).expect("final header");
+                (m.header.height, m.cumulative_work)
+            } else {
+                let p = self.entries.get(&parent).ok_or(LedgerError::UnknownParent)?;
+                if p.invalid {
+                    return Err(LedgerError::InvalidParent);
+                }
+                (p.block.height(), p.cumulative_work)
             }
-            (p.block.height(), p.cumulative_work)
         };
         self.check_boundary(&id, &parent, parent_height + 1)?;
         let pow_hash = self.check_header(&block, &parent, parent_height, now)?;
@@ -737,6 +1110,7 @@ impl Ledger {
             self.state_overlay(&block)?;
         }
         let entry = Entry {
+            location: None,
             cumulative_work: parent_work + block.header.difficulty as u128,
             generated: self.generated_at(&parent).saturating_add(block.header.reward),
             pow_hash,
@@ -827,9 +1201,7 @@ impl Ledger {
         if h.reward != reward {
             return Err(LedgerError::BadReward { expected: reward, got: h.reward });
         }
-        if block.transfers.len() > MAX_BLOCK_TRANSFERS {
-            return Err(LedgerError::TooManyTransfers);
-        }
+        check_transfer_limits(&block.transfers)?;
         if block.votes.len() > MAX_BLOCK_VOTES {
             return Err(LedgerError::TooManyVotes);
         }
@@ -838,6 +1210,9 @@ impl Ledger {
         }
         if !block.body_matches_header() {
             return Err(LedgerError::BadBodyRoot);
+        }
+        if !self.genesis.finality.is_checkpoint(h.height) && !h.state_root.is_empty() {
+            return Err(LedgerError::BadStateRoot);
         }
         // Last: RandomX in light mode is by far the most expensive check.
         let pow_hash = h.pow_hash(&self.seed_after(parent));
@@ -848,8 +1223,12 @@ impl Ledger {
     }
 
     /// Account changes from applying `block` on top of the current tip, in
-    /// order: slashing evidence, the matured miner payout, then transfers.
+    /// order: the checkpoint state root check, slashing evidence, the
+    /// matured miner payout, then transfers.
     fn state_overlay(&self, block: &Block) -> Result<BTreeMap<Address, Account>, LedgerError> {
+        if self.genesis.finality.is_checkpoint(block.height()) && block.header.state_root != self.tip_state_root() {
+            return Err(LedgerError::BadStateRoot);
+        }
         let mut overlay: BTreeMap<Address, Account> = BTreeMap::new();
         let base = |a: &Address| self.accounts.get(a).copied().unwrap_or_default();
         for ev in &block.evidence {
@@ -860,10 +1239,9 @@ impl Ledger {
         }
         let height = block.height();
         if height > COINBASE_MATURITY {
-            let matured = self.block_at(height - COINBASE_MATURITY).expect("ancestor on active chain");
-            let miner = matured.header.miner;
+            let (miner, payout) = self.payout_at(height - COINBASE_MATURITY).expect("ancestor on active chain");
             let acct = overlay.get(&miner).copied().unwrap_or_else(|| base(&miner));
-            let balance = credit(acct.balance, self.miner_payout(matured)).ok_or(LedgerError::BalanceOverflow)?;
+            let balance = credit(acct.balance, payout).ok_or(LedgerError::BalanceOverflow)?;
             overlay.insert(miner, Account { balance, ..acct });
         }
         for st in &block.transfers {
@@ -958,7 +1336,7 @@ impl Ledger {
         let mut step = 1u64;
         let mut h = self.height();
         while h > 0 {
-            out.push(self.block_at(h).expect("active height").id());
+            out.push(self.id_at(h).expect("active height"));
             if out.len() >= 10 {
                 step *= 2;
             }
@@ -969,9 +1347,58 @@ impl Ledger {
     }
 }
 
+/// The quorum links proving `boundary` finalized: the justification chain
+/// from genesis up to it, then the link that finalized it. Empty for genesis
+/// or when the finalizing link is unknown.
+fn cert_chain(
+    boundary: Checkpoint,
+    justifier: &HashMap<Checkpoint, Checkpoint>,
+    finalizer: &HashMap<Checkpoint, Checkpoint>,
+    votes: impl Fn(&Checkpoint, &Checkpoint) -> Vec<SignedVote>,
+) -> Vec<CertLink> {
+    let Some(&next) = finalizer.get(&boundary) else { return Vec::new() };
+    let mut links = vec![CertLink { source: boundary, target: next, votes: votes(&boundary, &next) }];
+    let mut cur = boundary;
+    while cur.height > 0 {
+        let Some(&source) = justifier.get(&cur) else { break };
+        links.push(CertLink { source, target: cur, votes: votes(&source, &cur) });
+        cur = source;
+    }
+    links.reverse();
+    links
+}
+
+/// Check that finalized headers 1..=n link from genesis, with consistent
+/// cumulative work, issuance and rewards.
+fn check_final_chain(genesis: &Genesis, genesis_id: BlockId, finals: &[FinalHeader]) -> Result<(), LedgerError> {
+    let bad = |m: String| LedgerError::Corrupt { line: 0, msg: format!("finalized headers: {m}") };
+    let (mut prev, mut work, mut generated) = (genesis_id, 0u128, genesis.allocated());
+    for (i, f) in finals.iter().enumerate() {
+        let h = &f.header;
+        if h.height != i as u64 + 1 || prev_id(h) != prev {
+            return Err(bad(format!("header {} does not link", i + 1)));
+        }
+        if h.reward != block_reward(generated, genesis.pow.target_block_secs) {
+            return Err(bad(format!("reward at {}", h.height)));
+        }
+        work += h.difficulty as u128;
+        generated = generated.saturating_add(h.reward);
+        if f.cumulative_work != work || f.generated != generated {
+            return Err(bad(format!("work or issuance at {}", h.height)));
+        }
+        prev = h.id();
+    }
+    Ok(())
+}
+
 /// A block's parent id.
 fn prev_of(b: &Block) -> BlockId {
-    b.header.prev_id.as_slice().try_into().expect("ids are 64 bytes")
+    prev_id(&b.header)
+}
+
+/// A header's parent id.
+fn prev_id(h: &BlockHeader) -> BlockId {
+    h.prev_id.as_slice().try_into().expect("ids are 64 bytes")
 }
 
 /// Mine the next active-chain block over `transfers`, searching nonces until
@@ -1022,7 +1449,11 @@ pub(crate) mod test_util {
     }
 
     pub fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-        let t = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
+        signed_fee(from, to, amount, 0, nonce)
+    }
+
+    pub fn signed_fee(from: u8, to: u8, amount: u64, fee: u64, nonce: u64) -> SignedTransfer {
+        let t = Transfer::new(CHAIN, addr(from), addr(to), amount, fee, nonce);
         SignedTransfer::sign(t, &kp(from)).unwrap()
     }
 
@@ -1136,6 +1567,51 @@ mod tests {
         mine_on(&mut l, vec![], 8);
         assert_eq!(l.balance(&addr(9)), first.header.reward);
         assert!(!l.immature_rewards().contains_key(&addr(9)));
+    }
+
+    #[test]
+    fn fees_reach_the_miner_at_maturity_and_create_no_coins() {
+        let mut l = Ledger::new(genesis(&[(1, 1_000_000), (2, 0)])).unwrap();
+        let supply_holds = |l: &Ledger| {
+            let immature: u64 = l.immature_rewards().values().sum();
+            assert_eq!(l.total_supply() + immature, l.generated(), "fees move coins, never create them");
+        };
+        let first = mine_on(&mut l, vec![signed_fee(1, 2, 10, 7, 0)], 9);
+        assert_eq!((l.balance(&addr(1)), l.balance(&addr(2))), (1_000_000 - 17, 10));
+        assert_eq!(l.immature_rewards()[&addr(9)], first.header.reward + 7);
+        supply_holds(&l);
+        for _ in 0..COINBASE_MATURITY {
+            mine_on(&mut l, vec![], 8);
+        }
+        assert_eq!(l.balance(&addr(9)), first.header.reward + 7);
+        supply_holds(&l);
+    }
+
+    #[test]
+    fn balance_must_cover_amount_plus_fee() {
+        let l = setup();
+        let now = l.ancestry(&l.tip_id(), 1)[0].timestamp + 60;
+        assert_eq!(
+            l.template(addr(9), &[signed_fee(1, 2, 95, 6, 0)], &[], &[], now),
+            Err(LedgerError::InsufficientFunds { balance: 100, amount: 101 })
+        );
+        assert_eq!(
+            l.template(addr(9), &[signed_fee(1, 2, 1, u64::MAX, 0)], &[], &[], now),
+            Err(LedgerError::BalanceOverflow)
+        );
+    }
+
+    #[test]
+    fn block_transfer_bytes_are_capped() {
+        use ql_core::{Scheme, Transfer};
+        let slh = Scheme::SlhDsaSha2_128s;
+        let k = slh.keypair_from_seed(vec![1; slh.seed_len()]).unwrap();
+        let st = SignedTransfer::sign(Transfer::new(CHAIN, Address::of(&k), addr(2), 1, 0, 0), &k).unwrap();
+        let fits = MAX_BLOCK_TRANSFER_BYTES / st.wire_size();
+        assert!(fits < MAX_BLOCK_TRANSFERS, "bytes bind before the count for SLH-DSA");
+        assert_eq!(check_transfer_limits(&vec![st.clone(); fits]), Ok(()));
+        assert_eq!(check_transfer_limits(&vec![st; fits + 1]), Err(LedgerError::TooManyTransferBytes));
+        assert_eq!(check_transfer_limits(&vec![signed(1, 2, 1, 0); MAX_BLOCK_TRANSFERS + 1]), Err(LedgerError::TooManyTransfers));
     }
 
     #[test]
@@ -1405,7 +1881,7 @@ mod finality_tests {
     #[test]
     fn bond_and_unbond_are_refused() {
         let mut l = solo();
-        let bond = SignedTransfer::sign(Transfer::staking(TxKind::Bond, CHAIN, addr(2), 5, 0), &kp(2)).unwrap();
+        let bond = SignedTransfer::sign(Transfer::staking(TxKind::Bond, CHAIN, addr(2), 5, 0, 0), &kp(2)).unwrap();
         assert_eq!(l.check_transfer(&bond), Err(LedgerError::StakingDisabled));
         let b = mine_child(&l, None, vec![bond], 9, 0);
         assert_eq!(l.add_block(b, None), Err(LedgerError::StakingDisabled));
@@ -1724,5 +2200,65 @@ mod finality_tests {
         drop(store);
         let reopened = crate::store::LedgerStore::open(&path).unwrap();
         assert_eq!(reopened.ledger().boundary(), l.boundary());
+    }
+}
+
+#[cfg(test)]
+mod state_root_tests {
+    use super::test_util::*;
+    use super::*;
+
+    /// Re-mine `b` after `edit` changes its header.
+    fn remine(l: &Ledger, mut b: Block, edit: impl FnOnce(&mut BlockHeader)) -> Block {
+        edit(&mut b.header);
+        let parent = prev_of(&b);
+        b.header.nonce = crate::block::mine(&b.header, &l.seed_after(&parent), 0, u64::MAX).unwrap();
+        b
+    }
+
+    #[test]
+    fn checkpoint_headers_commit_to_the_state_they_build_on() {
+        let mut l = Ledger::new(genesis(&[(1, 100)])).unwrap();
+        mine_on(&mut l, vec![signed(1, 2, 10, 0)], 9);
+        let root = l.tip_state_root();
+        let c2 = mine_on(&mut l, vec![], 9);
+        assert_eq!(c2.header.state_root, root, "checkpoint 2 commits to the state after block 1");
+        assert!(l.block_at(1).unwrap().header.state_root.is_empty(), "non-checkpoints carry none");
+    }
+
+    #[test]
+    fn wrong_state_root_is_rejected_when_extending_the_tip() {
+        let mut l = Ledger::new(genesis(&[(1, 100)])).unwrap();
+        mine_on(&mut l, vec![], 9);
+        let good = mine_child(&l, l.block_at(1), vec![], 9, 0);
+        let bad = remine(&l, good.clone(), |h| h.state_root = vec![7; 64]);
+        assert_eq!(l.add_block(bad, None), Err(LedgerError::BadStateRoot));
+        let stray = remine(&l, mine_child(&l, None, vec![], 3, 4), |h| h.state_root = vec![7; 64]);
+        assert_eq!(l.add_block(stray, None), Err(LedgerError::BadStateRoot), "height 1 is not a checkpoint");
+        assert_eq!(l.add_block(good, None), Ok(AddOutcome::Extended));
+    }
+
+    #[test]
+    fn wrong_state_root_on_a_side_branch_fails_when_the_branch_is_applied() {
+        let mut l = Ledger::new(genesis(&[(1, 100)])).unwrap();
+        mine_on(&mut l, vec![], 9);
+        mine_on(&mut l, vec![], 9);
+        let tip = l.tip_id();
+        // A competing branch from genesis whose checkpoint 2 lies about the state.
+        let s1 = mine_child(&l, None, vec![], 7, 3);
+        l.add_block(s1.clone(), None).unwrap();
+        let s2 = remine(&l, mine_child(&l, Some(&s1), vec![], 7, 0), |h| h.state_root = vec![7; 64]);
+        assert_eq!(l.add_block(s2.clone(), None), Ok(AddOutcome::SideBranch), "equal work: not applied yet");
+        // Extend the lying branch until it outweighs the active chain.
+        let mut parent = s2;
+        let outcome = loop {
+            let next = mine_child(&l, Some(&parent), vec![], 7, 0);
+            match l.add_block(next.clone(), None) {
+                Ok(AddOutcome::SideBranch) => parent = next,
+                other => break other,
+            }
+        };
+        assert_eq!(outcome, Err(LedgerError::BadStateRoot), "fails when the branch is applied");
+        assert_eq!(l.tip_id(), tip, "previous chain restored");
     }
 }

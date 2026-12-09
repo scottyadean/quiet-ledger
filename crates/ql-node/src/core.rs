@@ -6,14 +6,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
 
 use ql_core::{Address, SignedTransfer};
 use ql_ledger::{
     AddOutcome, Block, BlockHeader, BlockId, Checkpoint, FinalityCertificate, Genesis, Ledger, LedgerError, LedgerStore,
-    MAX_BLOCK_TRANSFERS, Mempool, MempoolLimits, Seed, SignedVote, SlashEvidence, VoteAdmit, VotePool, mine,
+    MAX_BLOCK_TRANSFER_BYTES, MAX_BLOCK_TRANSFERS, Mempool, MempoolLimits, Seed, SignedVote, SlashEvidence, VoteAdmit, VotePool, mine,
 };
 
 use crate::seen::{Id, SeenSet};
@@ -69,6 +69,17 @@ impl BlockTemplate {
     }
 }
 
+/// How this node stores the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Storage {
+    /// Height of the snapshot on disk (0 for none).
+    pub snapshot_height: u64,
+    /// Lowest height whose block body this node has: 1 for a full history,
+    /// higher for a node that joined from a snapshot.
+    pub history_from: u64,
+    pub snapshot_error: Option<String>,
+}
+
 /// Main-chain tip summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tip {
@@ -101,6 +112,23 @@ pub struct NodeCore {
     events: broadcast::Sender<Event>,
     /// Bumped whenever the tip or the mempool changes.
     generation: AtomicU64,
+    /// `generation` when the mempool was last saved to disk.
+    saved_generation: AtomicU64,
+    /// What restoring the saved mempool did at startup, for the operator.
+    restore_note: Option<String>,
+}
+
+/// Re-admit the transfers saved before the last shutdown. Returns a note
+/// for the operator when there was anything to restore.
+fn restore_mempool(store: &LedgerStore, mempool: &mut Mempool) -> Option<String> {
+    match store.load_mempool() {
+        Ok(saved) if saved.is_empty() => None,
+        Ok(saved) => {
+            let (admitted, skipped) = mempool.restore(store.ledger(), saved, now_ms());
+            Some(format!("restored {admitted} pending transfers ({skipped} no longer valid)"))
+        }
+        Err(e) => Some(format!("ignored the saved mempool: {e}")),
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -124,13 +152,59 @@ pub fn work_from_bytes(bytes: &[u8]) -> u128 {
 impl NodeCore {
     pub fn new(store: LedgerStore, config: CoreConfig) -> Arc<Self> {
         let (events, _) = broadcast::channel(4096);
-        let state = State {
-            store,
-            mempool: Mempool::new(config.limits),
-            votes: VotePool::new(),
-            seen: SeenSet::new(config.seen_capacity),
-        };
-        Arc::new(NodeCore { config, state: Mutex::new(state), events, generation: AtomicU64::new(0) })
+        let mut mempool = Mempool::new(config.limits);
+        let restore_note = restore_mempool(&store, &mut mempool);
+        let state = State { store, mempool, votes: VotePool::new(), seen: SeenSet::new(config.seen_capacity) };
+        Arc::new(NodeCore {
+            config,
+            state: Mutex::new(state),
+            events,
+            generation: AtomicU64::new(0),
+            saved_generation: AtomicU64::new(0),
+            restore_note,
+        })
+    }
+
+    /// What restoring the saved mempool did at startup, if there was one.
+    pub fn restore_note(&self) -> Option<&str> {
+        self.restore_note.as_deref()
+    }
+
+    /// Save pending transfers if anything changed since the last save.
+    /// Returns true if it wrote.
+    pub fn save_mempool(&self) -> Result<bool, LedgerError> {
+        let generation = self.generation();
+        if generation == self.saved_generation.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        {
+            let s = self.state();
+            s.store.save_mempool(&s.mempool.saved())?;
+        }
+        self.saved_generation.store(generation, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Save the mempool every `every` while it changes. Runs until the task is dropped.
+    pub async fn run_mempool_saver(self: Arc<Self>, every: Duration) {
+        let mut tick = tokio::time::interval(every);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            match self.save_mempool() {
+                Err(e) if !failing => {
+                    eprintln!("cannot save the mempool: {e}");
+                    failing = true;
+                }
+                Err(_) => {}
+                Ok(_) => failing = false,
+            }
+        }
+    }
+
+    /// Fee per byte likely to get a transfer into the next block.
+    pub fn suggested_fee_rate(&self) -> u64 {
+        self.state().mempool.suggested_fee_rate(MAX_BLOCK_TRANSFERS, MAX_BLOCK_TRANSFER_BYTES)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -177,6 +251,24 @@ impl NodeCore {
             cumulative_work: l.cumulative_work(),
             justified: l.finality().justified,
             finalized: l.boundary(),
+        }
+    }
+
+    /// Active-chain blocks in `from..=to`, reading finalized bodies from disk.
+    pub fn blocks_range(&self, from: u64, to: u64) -> Result<Vec<Block>, LedgerError> {
+        self.state().store.blocks_range(from, to)
+    }
+
+    /// Storage status: snapshot height (0 for none), the lowest height
+    /// whose body this node has (1 for a full history), and whether
+    /// snapshots stopped being written.
+    pub fn storage(&self) -> Storage {
+        let s = self.state();
+        let history_from = s.store.ledger().history_from();
+        Storage {
+            snapshot_height: s.store.snapshot_height(),
+            history_from,
+            snapshot_error: s.store.snapshot_error().map(str::to_string),
         }
     }
 
@@ -243,6 +335,16 @@ impl NodeCore {
         (s.votes.votes().iter().map(SignedVote::id).collect(), s.votes.evidence().iter().map(SlashEvidence::id).collect())
     }
 
+    /// Our snapshot at the finalized boundary and the finalized headers
+    /// below it, for peers joining without history.
+    pub fn snapshot_bundle(&self) -> Result<Option<(ql_ledger::Snapshot, Vec<ql_ledger::FinalHeader>)>, LedgerError> {
+        let s = self.state();
+        Ok(s.store.snapshot()?.map(|snap| {
+            let n = snap.boundary.height.saturating_sub(1) as usize;
+            (snap, s.store.ledger().final_headers()[..n].to_vec())
+        }))
+    }
+
     /// Certificate proving our finalized boundary, for peers.
     pub fn certificate(&self) -> FinalityCertificate {
         self.state().store.ledger().certificate()
@@ -272,7 +374,10 @@ impl NodeCore {
     }
 
     pub fn blocks_after(&self, locator: &[BlockId], limit: usize) -> Vec<Block> {
-        self.state().store.ledger().blocks_after_locator(locator, limit)
+        self.state().store.blocks_after_locator(locator, limit).unwrap_or_else(|e| {
+            eprintln!("cannot read blocks for a peer: {e}");
+            Vec::new()
+        })
     }
 
     /// True if this transfer id was already processed (accepted, rejected or included).
@@ -342,7 +447,7 @@ impl NodeCore {
         if let Some(h) = ledger.halted() {
             return Err(LedgerError::Halted(h.to_string()));
         }
-        let transfers = s.mempool.select(MAX_BLOCK_TRANSFERS);
+        let transfers = s.mempool.select(ledger, MAX_BLOCK_TRANSFERS, MAX_BLOCK_TRANSFER_BYTES);
         let (votes, evidence) = s.votes.select(ledger);
         let header = ledger.template(miner, &transfers, &votes, &evidence, now_secs())?;
         let seed = ledger.seed_after(&ledger.tip_id());
@@ -373,12 +478,23 @@ pub(crate) mod test_util {
             pow: PowParams { target_block_secs: 1, initial_difficulty: 2 },
             finality: FinalityParams { checkpoint_interval: 2 },
             timestamp: now_secs() - 1_000,
-            allocations: vec![Allocation::new(addr(1), 1_000), Allocation { address: addr(5), amount: 100, voting: 100 }],
+            allocations: vec![Allocation::new(addr(1), 1_000_000), Allocation { address: addr(5), amount: 100, voting: 100 }],
         }
     }
 
+    /// The default minimum relay fee for a test (ML-DSA) transfer.
+    pub fn relay_fee() -> u64 {
+        let size = SignedTransfer::estimated_wire_size(Scheme::MlDsa44, CHAIN);
+        ql_core::supply::fee_for(MempoolLimits::DEFAULT.min_fee_per_byte, size).unwrap()
+    }
+
+    /// A transfer paying the default minimum relay fee.
     pub fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-        let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
+        signed_fee(from, to, amount, relay_fee(), nonce)
+    }
+
+    pub fn signed_fee(from: u8, to: u8, amount: u64, fee: u64, nonce: u64) -> SignedTransfer {
+        let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, fee, nonce);
         SignedTransfer::sign(tr, &kp(from)).unwrap()
     }
 
@@ -398,6 +514,7 @@ pub(crate) mod test_util {
 mod tests {
     use super::test_util::*;
     use super::*;
+    use ql_ledger::Allocation;
 
     #[test]
     fn mined_block_drains_mempool_and_announces() {
@@ -435,6 +552,53 @@ mod tests {
         assert_eq!(a.tip(), b.tip());
         assert_eq!(b.with_state(|_, m| m.len()), 1, "orphaned transfer is pending again");
         assert_eq!(b.with_state(|l, _| l.balance(&addr(2))), 0);
+    }
+
+    #[test]
+    fn mempool_survives_a_restart_and_skips_tampered_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("ledger.jsonl");
+        let c = NodeCore::new(LedgerStore::create(&path, genesis()).unwrap(), CoreConfig::DEFAULT);
+        assert!(!c.save_mempool().unwrap(), "nothing changed yet");
+        c.submit(signed(1, 2, 10, 0), Source::Local).unwrap();
+        c.submit(signed(1, 3, 10, 1), Source::Local).unwrap();
+        assert!(c.save_mempool().unwrap());
+        assert!(!c.save_mempool().unwrap(), "unchanged since the last save");
+        drop(c);
+
+        let c = NodeCore::new(LedgerStore::open(&path).unwrap(), CoreConfig::DEFAULT);
+        assert_eq!(c.restore_note(), Some("restored 2 pending transfers (0 no longer valid)"));
+        assert_eq!(c.with_state(|_, m| m.len()), 2);
+        drop(c);
+
+        // Tamper with the second transfer: its signature no longer verifies.
+        let mp = ql_ledger::mempool_path(&path);
+        let text = std::fs::read_to_string(&mp).unwrap();
+        let mut saved: Vec<ql_ledger::SavedTransfer> = serde_json::from_str(&text).unwrap();
+        saved[1].transfer.transfer.amount = 11;
+        std::fs::write(&mp, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let c = NodeCore::new(LedgerStore::open(&path).unwrap(), CoreConfig::DEFAULT);
+        assert_eq!(c.restore_note(), Some("restored 1 pending transfers (1 no longer valid)"));
+
+        std::fs::write(&mp, b"not json").unwrap();
+        let c = NodeCore::new(LedgerStore::open(&path).unwrap(), CoreConfig::DEFAULT);
+        assert!(c.restore_note().unwrap().starts_with("ignored the saved mempool"));
+        assert_eq!(c.with_state(|_, m| m.len()), 0);
+    }
+
+    #[test]
+    fn templates_put_the_highest_fee_rate_first() {
+        let d = tempfile::tempdir().unwrap();
+        let mut g = genesis();
+        g.allocations.push(Allocation::new(addr(3), 1_000_000));
+        let c = core(d.path(), g);
+        let fee = relay_fee();
+        c.submit(signed_fee(1, 2, 10, fee, 0), Source::Local).unwrap();
+        c.submit(signed_fee(3, 2, 10, fee * 2, 0), Source::Local).unwrap();
+        let t = c.block_template(addr(9)).unwrap();
+        let senders: Vec<Address> = t.transfers.iter().map(|st| st.transfer.sender).collect();
+        assert_eq!(senders, [addr(3), addr(1)]);
+        assert_eq!(c.suggested_fee_rate(), MempoolLimits::DEFAULT.min_fee_per_byte, "everything fits in one block");
     }
 
     #[test]

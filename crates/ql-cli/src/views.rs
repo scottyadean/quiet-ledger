@@ -44,6 +44,10 @@ pub struct TransferView {
     pub to: String,
     pub to_name: Option<String>,
     pub amount: u64,
+    /// Paid to the block's miner.
+    pub fee: u64,
+    /// Fee per byte, rounded down.
+    pub fee_rate: u64,
     pub nonce: u64,
     pub chain_id: String,
     pub scheme: &'static str,
@@ -76,6 +80,8 @@ pub struct BlockView {
     pub miner: String,
     pub miner_name: Option<String>,
     pub reward: u64,
+    /// Fees of the block's transfers, paid to the miner with the reward.
+    pub fees: u64,
     pub size_bytes: usize,
     pub confirmations: u64,
     /// On the finalized checkpoint's ancestry (or the checkpoint itself).
@@ -187,6 +193,11 @@ pub struct FinalityView {
     pub halted: Option<String>,
     /// Set after a failed ledger write: restart to recover.
     pub needs_recovery: Option<String>,
+    /// Finalized checkpoint of the snapshot on disk (0 for none).
+    pub snapshot_height: u64,
+    /// Lowest block height this node has a body for (1 = full history).
+    pub history_from: u64,
+    pub snapshot_error: Option<String>,
     pub staker: Option<StakerView>,
 }
 
@@ -317,6 +328,8 @@ pub struct Snapshot {
     pub finality: Option<FinalityView>,
     pub genesis: Vec<AccountView>,
     pub accounts: Vec<AccountView>,
+    /// The most recent active-chain blocks (at most `RECENT_BLOCKS`);
+    /// older ones are fetched one at a time (`/api/block/<height>`).
     pub blocks: Vec<BlockView>,
     pub mempool: Vec<PendingView>,
     pub pending_bytes: usize,
@@ -391,6 +404,8 @@ fn transfer_view(names: &Names, st: &SignedTransfer) -> TransferView {
         to: t.recipient.to_hex(),
         to_name: names.name(&t.recipient),
         amount: t.amount,
+        fee: t.fee,
+        fee_rate: st.fee_rate(),
         nonce: t.nonce,
         chain_id: t.chain_id.clone(),
         scheme: st.scheme.name(),
@@ -405,7 +420,17 @@ pub fn confirmations(tip_height: u64, height: u64) -> u64 {
     (tip_height + 1).saturating_sub(height)
 }
 
-fn block_view(names: &Names, ledger: &Ledger, b: &Block) -> BlockView {
+/// Blocks the UI shows in the chain strip.
+pub const RECENT_BLOCKS: usize = 50;
+
+/// The last `RECENT_BLOCKS` active-chain blocks held in memory, oldest first.
+fn recent_blocks(ledger: &Ledger) -> Vec<&Block> {
+    let all = ledger.blocks();
+    let skip = all.len().saturating_sub(RECENT_BLOCKS);
+    all.into_iter().skip(skip).collect()
+}
+
+pub fn block_view(names: &Names, ledger: &Ledger, b: &Block) -> BlockView {
     let h = &b.header;
     let id = b.id();
     // Every stored block was validated, so its hash is recorded.
@@ -423,6 +448,7 @@ fn block_view(names: &Names, ledger: &Ledger, b: &Block) -> BlockView {
         miner: h.miner.to_hex(),
         miner_name: names.name(&h.miner),
         reward: h.reward,
+        fees: ql_ledger::transfer_fees(&b.transfers),
         size_bytes: b.size_bytes(),
         confirmations: confirmations(ledger.height(), h.height),
         finalized: ledger.is_final(h.height),
@@ -463,8 +489,8 @@ pub fn finality_view(ledger: &Ledger, names: &Names) -> FinalityView {
     let interval = ledger.genesis().finality.checkpoint_interval;
     let total = u64::try_from(ledger.validators().total()).unwrap_or(u64::MAX);
     let target_height = f.justified.height + interval;
-    let current_link = ledger.block_at(target_height).map(|b| {
-        let target = Checkpoint::new(target_height, b.id());
+    let current_link = ledger.id_at(target_height).map(|id| {
+        let target = Checkpoint::new(target_height, id);
         let tally = f.tally(&f.justified, &target);
         let weight = tally.map_or(0, |t| u64::try_from(t.weight).unwrap_or(u64::MAX));
         LinkView {
@@ -499,6 +525,9 @@ pub fn finality_view(ledger: &Ledger, names: &Names) -> FinalityView {
         pending_evidence: 0,
         halted: ledger.halted().map(str::to_string),
         needs_recovery: None,
+        snapshot_height: 0,
+        history_from: 1,
+        snapshot_error: None,
         staker: None,
     }
 }
@@ -610,7 +639,7 @@ pub fn build_snapshot(ledger: &Ledger, mempool: Option<&Mempool>, wallets: &[Wal
         finality: Some(finality_view(ledger, &names)),
         genesis,
         accounts,
-        blocks: ledger.blocks().into_iter().map(|b| block_view(&names, ledger, b)).collect(),
+        blocks: recent_blocks(ledger).into_iter().map(|b| block_view(&names, ledger, b)).collect(),
         mempool: pending,
         pending_bytes: mempool.map_or(0, Mempool::pending_bytes),
         role: "offline",

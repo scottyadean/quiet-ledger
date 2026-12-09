@@ -279,8 +279,29 @@ impl ValidatorSet {
     }
 }
 
+/// Serde helper: a map stored as a list of (key, value) pairs, for keys
+/// that are not strings (JSON object keys must be).
+mod vec_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(m: &BTreeMap<K, V>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m.iter())
+    }
+
+    pub fn deserialize<'de, K, V, D>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
 /// Votes counted for one link.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkTally {
     pub weight: u128,
     pub voters: BTreeSet<Address>,
@@ -294,15 +315,17 @@ pub struct Progress {
 }
 
 /// Finality as seen by one branch, after its latest block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityState {
     /// Highest justified checkpoint.
     pub justified: Checkpoint,
     pub finalized: Checkpoint,
     /// Justified checkpoints at or above `finalized`, each with the source
     /// of the link that justified it (genesis maps to itself).
+    #[serde(with = "vec_map")]
     justified_by: BTreeMap<Checkpoint, Checkpoint>,
     /// Tallies for links whose target is above `finalized`.
+    #[serde(with = "vec_map")]
     links: BTreeMap<(Checkpoint, Checkpoint), LinkTally>,
     /// Validators slashed on this branch.
     slashed: BTreeSet<Address>,
@@ -319,6 +342,33 @@ impl FinalityState {
             links: BTreeMap::new(),
             slashed: BTreeSet::new(),
         }
+    }
+
+    /// Deterministic encoding of every field, for state commitments.
+    pub fn commitment_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.justified.bytes());
+        out.extend_from_slice(&self.finalized.bytes());
+        out.extend_from_slice(&(self.justified_by.len() as u64).to_be_bytes());
+        for (target, source) in &self.justified_by {
+            out.extend_from_slice(&target.bytes());
+            out.extend_from_slice(&source.bytes());
+        }
+        out.extend_from_slice(&(self.links.len() as u64).to_be_bytes());
+        for ((source, target), tally) in &self.links {
+            out.extend_from_slice(&source.bytes());
+            out.extend_from_slice(&target.bytes());
+            out.extend_from_slice(&tally.weight.to_be_bytes());
+            out.extend_from_slice(&(tally.voters.len() as u64).to_be_bytes());
+            for v in &tally.voters {
+                out.extend_from_slice(&v.0);
+            }
+        }
+        out.extend_from_slice(&(self.slashed.len() as u64).to_be_bytes());
+        for a in &self.slashed {
+            out.extend_from_slice(&a.0);
+        }
+        out
     }
 
     pub fn is_justified(&self, c: &Checkpoint) -> bool {

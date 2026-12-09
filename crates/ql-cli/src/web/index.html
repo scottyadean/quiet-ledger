@@ -44,6 +44,7 @@
   button:disabled { opacity: .5; cursor: wait; }
   button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
   .status { min-height: 40px; font-size: 13px; color: var(--muted); }
+  .fee-hint { font-size: 11px; color: var(--muted); min-height: 14px; }
   .status.ok { color: var(--ok); } .status.err { color: var(--bad); }
   .chain { display: flex; align-items: stretch; overflow-x: auto; padding: 4px 2px 12px; gap: 0; }
   .block { flex: 0 0 190px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; transition: border-color .2s, transform .2s; }
@@ -147,6 +148,8 @@
         <label>From <select id="from"></select></label>
         <label>To <select id="to"></select></label>
         <label>Amount (units) <input id="amount" type="number" min="1" step="1" value="10"></label>
+        <label>Fee (units, paid to the miner) <input id="fee" type="number" min="0" step="1" placeholder="suggested">
+          <span class="fee-hint" id="feeHint"></span></label>
         <label>Sender wallet password <input id="password" type="password" autocomplete="current-password" required></label>
         <button id="sendBtn" type="submit">Sign and submit</button>
         <div class="status" id="status"></div>
@@ -187,7 +190,13 @@
   </section>
 
   <section>
-    <h2>Block detail</h2>
+    <div class="bench-head">
+      <h2>Block detail</h2>
+      <form id="goto" style="display:flex;gap:8px;grid-template-columns:none">
+        <input id="gotoHeight" type="number" min="1" step="1" placeholder="height" style="width:110px">
+        <button class="ghost" type="submit">Open block</button>
+      </form>
+    </div>
     <div id="detail" class="empty">Select a block.</div>
   </section>
 
@@ -205,6 +214,8 @@
 const $ = (id) => document.getElementById(id);
 let state = null;
 let selected = null;
+/** Blocks loaded on demand (older than the recent ones in /api/state), by height. */
+const loadedBlocks = new Map();
 let knownHeight = -1;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -293,6 +304,13 @@ function renderChain(s) {
       <div class="hash">hash <b>${short(s.genesis_hash)}</b></div>
       <div class="tx">${s.genesis.length ? s.genesis.map((g) => `${label(g.name, g.address)}: ${coin(g.balance)}`).join("<br>") : "fair launch: no allocations"}</div>
     </div>`];
+  const firstShown = s.blocks.length ? s.blocks[0].height : s.height + 1;
+  if (firstShown > 1) {
+    parts.push(`<div class="link">&hellip;</div>`);
+    parts.push(`<div class="block genesis" style="cursor:default"><div class="h">Earlier blocks</div>
+      <div class="hash">#1 to #${firstShown - 1}</div>
+      <div class="tx">${firstShown - 1 <= (s.finality ? s.finality.finalized.height : 0) ? "finalized; bodies on disk" : "not shown"}. Use <b>Open block</b> to view one.</div></div>`);
+  }
   for (const b of s.blocks) {
     const isNew = knownHeight >= 0 && b.height > knownHeight;
     parts.push(`<div class="link">prev</div>`);
@@ -327,8 +345,12 @@ function renderDetail(s) {
     </dl>`;
     return;
   }
-  const b = s.blocks.find((x) => x.height === selected);
-  if (!b) { $("detail").innerHTML = ""; return; }
+  const b = s.blocks.find((x) => x.height === selected) || loadedBlocks.get(selected);
+  if (!b) {
+    $("detail").innerHTML = `<div class="empty">Loading block #${selected}...</div>`;
+    loadBlock(selected);
+    return;
+  }
   $("detail").innerHTML = `<dl class="detail">
       <dt>height</dt><dd>${b.height}</dd>
       <dt>time</dt><dd>${new Date(b.timestamp_ms).toISOString()}</dd>
@@ -343,7 +365,7 @@ function renderDetail(s) {
       ${b.evidence.length ? `<dt>slashing evidence</dt><dd>${b.evidence.map((e) => `${label(e.validator_name, e.validator)} (${esc(e.kind)} vote)`).join("<br>")}</dd>` : ""}
       <dt>nonce</dt><dd>${b.nonce}</dd>
       <dt>miner</dt><dd>${b.miner_name ? esc(b.miner_name) + " " : ""}${b.miner}</dd>
-      <dt>reward</dt><dd>${coin(b.reward)} coins, spendable after 60 more blocks</dd>
+      <dt>reward</dt><dd>${coin(b.reward)} coins${b.fees ? ` + ${coin(b.fees)} in fees` : ""}, paid to the miner 60 blocks later</dd>
       <dt>confirmations</dt><dd>${b.confirmations}</dd>
       <dt>transfers</dt><dd>${b.transfers.length}</dd>
       <dt>block size</dt><dd>${fmt(b.size_bytes)} B</dd>
@@ -356,12 +378,13 @@ function renderDetail(s) {
           <dt>from</dt><dd>${t.from}</dd>
           <dt>to</dt><dd>${t.to}</dd>
           <dt>tx number</dt><dd>${t.nonce}</dd>
+          <dt>fee</dt><dd>${fmt(t.fee)} units (${fmt(t.fee_rate)} per byte)</dd>
           <dt>chain id</dt><dd>${esc(t.chain_id)}</dd>
           <dt>scheme</dt><dd>${esc(t.scheme)}</dd>
           <dt>public key</dt><dd>${fmt(t.public_key_bytes)} B</dd>
           <dt>signature</dt><dd>${fmt(t.signature_bytes)} B</dd>
           <dt>on-ledger size</dt><dd>${fmt(t.wire_bytes)} B</dd>
-          <dt>verified</dt><dd style="color:var(--ok)">yes, on every replay from genesis</dd>
+          <dt>verified</dt><dd style="color:var(--ok)">yes, when the block was accepted</dd>
         </dl>
       </div>`).join("")}`;
 }
@@ -384,7 +407,8 @@ function renderPool(s) {
   $("poolSection").style.display = running ? "" : "none";
   if (!running) return;
   $("pool").innerHTML = s.mempool.length
-    ? s.mempool.map((p) => `<div class="ptx">${txLine(p)} <small>tx #${p.nonce} &middot; ${kb(p.wire_bytes)}</small></div>`).join("")
+    ? [...s.mempool].sort((a, b) => b.fee_rate - a.fee_rate)
+        .map((p) => `<div class="ptx">${txLine(p)} <small>tx #${p.nonce} &middot; ${kb(p.wire_bytes)} &middot; fee ${fmt(p.fee)} (${fmt(p.fee_rate)}/B)</small></div>`).join("")
     : `<div class="empty">No pending transfers.</div>`;
   renderCountdown();
 }
@@ -605,6 +629,7 @@ function renderFinality(s) {
       ${stat("next checkpoint", `#${f.next_checkpoint}`, `every ${f.checkpoint_interval} blocks`)}
       ${stat("quorum", `${fmt(f.quorum_weight)} / ${fmt(f.total_weight)}`, "two thirds of genesis weight")}
       ${stat("pending", `${f.pending_votes} vote${f.pending_votes === 1 ? "" : "s"}`, `${f.pending_evidence} slashing evidence`)}
+      ${stat("storage", f.history_from > 1 ? "fast" : "archival", `${f.snapshot_height ? `snapshot at #${f.snapshot_height}` : "no snapshot yet"}${f.history_from > 1 ? `, history from #${f.history_from}` : ""}${f.snapshot_error ? `, snapshots stopped: ${esc(f.snapshot_error)}` : ""}`)}
     </div>
     ${linkHtml}
     ${f.validators.length ? `<table style="margin-top:12px"><tr><th>validator</th><th>voting weight</th><th>share</th><th>locked</th><th>status</th></tr>
@@ -612,6 +637,17 @@ function renderFinality(s) {
         <td>${v.slashed ? `<span class="badge slash">slashed</span>` : link && link.voters.includes(v.name || v.address) ? `<span class="badge final">voted</span>` : "active"}</td></tr>`).join("")}
     </table>` : ""}
     ${stakerHtml}`;
+}
+
+/** Fetch one block (from disk when its body left memory) and show it. */
+async function loadBlock(height) {
+  try {
+    const b = await api(`/api/block/${height}`);
+    loadedBlocks.set(height, b);
+    if (selected === height) renderDetail(state);
+  } catch (e) {
+    if (selected === height) $("detail").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
 function render() {
@@ -627,8 +663,22 @@ function render() {
   knownHeight = state.height;
 }
 
+/** Latest /api/fee answer: minimum and suggested fees per scheme. */
+let feeQuote = null;
+
+/** Suggested fee for the selected sender's scheme, shown under the fee box. */
+function renderFeeHint() {
+  const acct = state?.accounts.find((a) => a.name === $("from").value);
+  const q = feeQuote?.schemes.find((x) => x.scheme === acct?.scheme);
+  $("feeHint").textContent = q
+    ? `suggested ${fmt(q.suggested_fee)} units (${coin(q.suggested_fee)} coins) for a ${fmt(q.wire_bytes)} B ${q.scheme} transfer; minimum ${fmt(q.min_fee)}`
+    : "";
+}
+
 async function refresh() {
   try {
+    if (state?.role !== "offline") feeQuote = await api("/api/fee").catch(() => null);
+    renderFeeHint();
     const s = await api("/api/state");
     const changed = JSON.stringify(s) !== JSON.stringify(state);
     if (!changed) return;
@@ -676,17 +726,18 @@ function showDelta(el, amount, cls) {
 $("send").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const from = $("from").value, to = $("to").value, amount = Number($("amount").value), password = $("password").value;
+  const fee = $("fee").value === "" ? undefined : Number($("fee").value);
   const fromAcct = state.accounts.find((a) => a.name === from);
   $("sendBtn").disabled = true;
   $("status").className = "status";
   $("status").textContent = `Unlocking wallet and signing with ${fromAcct?.scheme || "wallet key"}...`;
   try {
-    const r = await api("/api/transfer", { from, password, to, amount });
+    const r = await api("/api/transfer", { from, password, to, amount, fee });
     flyCoin(cardFor(from), $("pool"));
     setTimeout(refresh, 900);
     $("password").value = "";
     $("status").className = "status ok";
-    $("status").textContent = `In the mempool as tx #${r.nonce} (${r.pending} pending). Signature ${fmt(r.signature_bytes)} B, signed in ${r.sign_ms.toFixed(1)} ms. Balances update when the next block is made.`;
+    $("status").textContent = `In the mempool as tx #${r.nonce} (${r.pending} pending), fee ${fmt(r.fee)} units. Signature ${fmt(r.signature_bytes)} B, signed in ${r.sign_ms.toFixed(1)} ms. Balances update when the next block is made.`;
   } catch (e) {
     $("status").className = "status err";
     $("status").textContent = "Rejected: " + e.message;
@@ -714,6 +765,17 @@ $("benchBtn").addEventListener("click", async () => {
     $("benchBtn").disabled = false;
   }
 });
+
+$("goto").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const h = Number($("gotoHeight").value);
+  if (!Number.isInteger(h) || h < 0) return;
+  selected = h;
+  loadedBlocks.delete(h);
+  renderDetail(state);
+});
+
+$("from").addEventListener("change", renderFeeHint);
 
 refresh();
 setInterval(refresh, 1500);

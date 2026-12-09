@@ -16,10 +16,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use ql_core::Scheme;
 use ql_core::supply::UNITS_PER_COIN;
-use ql_ledger::{FinalityParams, PowParams};
+use ql_ledger::{FinalityParams, MempoolLimits, PowParams};
 use ql_node::core::CoreConfig;
 use ql_node::mining::MinerMode;
-use ql_node::net::{NetConfig, fetch_genesis};
+use ql_node::net::{NetConfig, fetch_genesis, fetch_snapshot};
 
 use crate::node::{ChainSpec, Node, Receipt, parse_allocation, run_demo};
 use crate::password::{WALLET_ENV, read_password};
@@ -106,6 +106,10 @@ enum Cmd {
         to: String,
         #[arg(long)]
         amount: u64,
+        /// Fee in base units, paid to the miner [default: with --node, the
+        /// node's suggested fee; otherwise the standard minimum relay fee]
+        #[arg(long)]
+        fee: Option<u64>,
         /// URL of a running node's web API, e.g. http://127.0.0.1:8787
         #[arg(long)]
         node: Option<String>,
@@ -120,7 +124,15 @@ enum Cmd {
         peer: String,
         #[arg(long)]
         genesis_hash: String,
+        /// Start from the peer's snapshot at its latest finalized checkpoint
+        /// instead of replaying every block (verified: header chain, validator
+        /// certificate, and the checkpoint's state root). The node keeps no
+        /// history below that checkpoint.
+        #[arg(long)]
+        fast: bool,
     },
+    /// Replay the whole ledger from genesis and check it matches the snapshot
+    Verify,
     /// Print the chain id and genesis hash to share with people joining
     Genesis,
     /// Show balances (replays the ledger from genesis)
@@ -178,6 +190,9 @@ enum Cmd {
         /// (run `ql validator init-journal` first)
         #[arg(long)]
         stake: Option<String>,
+        /// Lowest fee per byte this node admits to its mempool and relays
+        #[arg(long, default_value_t = MempoolLimits::DEFAULT.min_fee_per_byte)]
+        min_fee_per_byte: u64,
     },
 }
 
@@ -208,13 +223,14 @@ fn coins(units: u64) -> String {
 
 fn print_receipt(r: &Receipt) {
     println!(
-        "mined block #{} ({}...) at difficulty {} in {:.0} ms, reward {} coins\n  tx {}...\n  signature {} B, signed transfer {} B, signed in {:.1} ms",
+        "mined block #{} ({}...) at difficulty {} in {:.0} ms, reward {} coins\n  tx {}... fee {} units\n  signature {} B, signed transfer {} B, signed in {:.1} ms",
         r.height,
         &r.block_id[..16],
         r.difficulty,
         r.mine_ms,
         coins(r.reward),
         &r.tx_id[..16],
+        r.fee,
         r.signature_bytes,
         r.wire_bytes,
         r.sign_ms
@@ -223,9 +239,10 @@ fn print_receipt(r: &Receipt) {
 
 fn print_submit(r: &SubmitReceipt) {
     println!(
-        "submitted to mempool: tx {}... (tx #{}), signature {} B, signed transfer {} B; {} pending",
+        "submitted to mempool: tx {}... (tx #{}), fee {} units, signature {} B, signed transfer {} B; {} pending",
         &r.tx_id[..16],
         r.nonce,
+        r.fee,
         r.signature_bytes,
         r.wire_bytes,
         r.pending
@@ -280,15 +297,15 @@ fn run(cli: Cli) -> BoxResult<()> {
             })?;
             println!("created {} with genesis hash {}", store.path().display(), hex::encode(store.ledger().genesis().hash()));
         }
-        Cmd::Transfer { from, to, amount, node: Some(url), .. } => {
+        Cmd::Transfer { from, to, amount, fee, node: Some(url), .. } => {
             let pw = read_password(WALLET_ENV, &format!("Password for '{from}'"), false)?;
-            print_submit(&client::submit_transfer(&node, &url, &from, &pw, &to, amount)?);
+            print_submit(&client::submit_transfer(&node, &url, &from, &pw, &to, amount, fee)?);
         }
-        Cmd::Transfer { from, to, amount, node: None, miner } => {
+        Cmd::Transfer { from, to, amount, fee, node: None, miner } => {
             // Fail fast if a node is running, before asking for a password.
             drop(node.lock()?);
             let pw = read_password(WALLET_ENV, &format!("Password for '{from}'"), false)?;
-            print_receipt(&node.transfer(&from, &pw, &to, amount, miner.as_deref())?);
+            print_receipt(&node.transfer(&from, &pw, &to, amount, fee, miner.as_deref())?);
         }
         Cmd::Balances => print_balances(&node)?,
         Cmd::Chain => println!("{}", serde_json::to_string_pretty(&node.snapshot()?.blocks)?),
@@ -305,7 +322,7 @@ fn run(cli: Cli) -> BoxResult<()> {
             println!("vote journal created at {}
 keep it with the key; start voting with: ql serve --stake {wallet}", path.display());
         }
-        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, mine, mine_threads, mine_mode, stake } => {
+        Cmd::Serve { port, p2p_port, p2p_bind, public_addr, peers, mine, mine_threads, mine_mode, stake, min_fee_per_byte } => {
             let miner = mine.map(|who| node.resolve(&who)).transpose()?;
             let validator = match &stake {
                 Some(w) => {
@@ -316,7 +333,9 @@ keep it with the key; start voting with: ql serve --stake {wallet}", path.displa
             };
             let public = public_addr.unwrap_or_else(|| format!("https://127.0.0.1:{p2p_port}"));
             let identity = Arc::new(node.node_identity()?);
-            let svc = Service::start(node, CoreConfig::DEFAULT, NetConfig::new(public, identity))?;
+            let limits = MempoolLimits { min_fee_per_byte, ..MempoolLimits::DEFAULT };
+            let core_config = CoreConfig { limits, ..CoreConfig::DEFAULT };
+            let svc = Service::start(node, core_config, NetConfig::new(public, identity))?;
             if let Some(to) = miner {
                 svc.start_mining(to, mine_threads, mine_mode.into());
             }
@@ -325,11 +344,20 @@ keep it with the key; start voting with: ql serve --stake {wallet}", path.displa
             }
             tokio::runtime::Runtime::new()?.block_on(run_node(svc, port, &p2p_bind, p2p_port, &peers))?;
         }
-        Cmd::Join { peer, genesis_hash } => {
+        Cmd::Verify => println!("{}", node.verify()?),
+        Cmd::Join { peer, genesis_hash, fast } => {
             let expected = hex::decode(genesis_hash.trim()).map_err(|e| format!("bad genesis hash: {e}"))?;
             let identity = node.node_identity()?;
-            let genesis = tokio::runtime::Runtime::new()?.block_on(fetch_genesis(&peer, &expected, &identity))?;
-            let store = node.init_from_genesis(genesis)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let genesis = rt.block_on(fetch_genesis(&peer, &expected, &identity))?;
+            let store = if fast {
+                let (snap, finals) = rt.block_on(fetch_snapshot(&peer, &identity))?;
+                let store = node.init_from_snapshot(genesis, finals, snap)?;
+                println!("verified the peer's snapshot at finalized block #{}", store.ledger().boundary().height);
+                store
+            } else {
+                node.init_from_genesis(genesis)?
+            };
             println!(
                 "joined chain '{}' (genesis {}...)\nnow run: ql --data {} serve --peer {peer}",
                 store.ledger().chain_id(),
@@ -365,8 +393,22 @@ async fn run_node(svc: Arc<Service>, port: u16, bind: &str, p2p_port: u16, peers
             eprintln!("{e}");
         }
     });
-    web::serve(svc, port).await
+    tokio::spawn(core.clone().run_mempool_saver(MEMPOOL_SAVE_EVERY));
+    let core = core.clone();
+    tokio::select! {
+        r = web::serve(svc, port) => r,
+        _ = tokio::signal::ctrl_c() => {
+            match core.save_mempool() {
+                Ok(_) => println!("saved {} pending transfers; stopping", core.with_state(|_, m| m.len())),
+                Err(e) => eprintln!("cannot save the mempool: {e}"),
+            }
+            Ok(())
+        }
+    }
 }
+
+/// How often a running node saves its mempool while it changes.
+const MEMPOOL_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {

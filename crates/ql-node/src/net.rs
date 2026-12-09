@@ -32,15 +32,16 @@ use crate::proto::node_client::NodeClient;
 use crate::proto::node_server::{Node as NodeRpc, NodeServer};
 use crate::proto::{
     AnnounceRequest, AnnounceResponse, BlockMessage, FinalityMessage, GenesisResponse, GetBlocksRequest,
-    GetEvidenceRequest, GetEvidenceResponse, GetFinalityRequest, GetGenesisRequest, GetTransfersRequest,
-    GetTransfersResponse, GetVotesRequest, GetVotesResponse, HandshakeRequest, HandshakeResponse,
+    GetEvidenceRequest, GetEvidenceResponse, GetFinalityRequest, GetGenesisRequest, GetSnapshotRequest,
+    GetTransfersRequest, GetTransfersResponse, GetVotesRequest, GetVotesResponse, HandshakeRequest, HandshakeResponse,
+    SnapshotMessage,
 };
 use crate::seen::Id;
 use crate::tls::{NodeIdentity, PeerIdentity, connect_channel, incoming, normalize_addr, parse_peer};
 
-/// 3: finality votes, evidence and certificates; chain status carries
-/// justified and finalized checkpoints.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: snapshots for joining at a finalized checkpoint, and checkpoint state
+/// roots in headers (3 added finality votes, evidence and certificates).
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Largest gRPC message accepted or sent. A 256-transfer SLH-DSA block is ~2 MB.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ANNOUNCE_IDS: usize = 1024;
@@ -834,6 +835,27 @@ impl NodeRpc for GrpcNode {
         Ok(Response::new(GetEvidenceResponse { evidence_json }))
     }
 
+    type GetSnapshotStream = SnapshotStream;
+
+    async fn get_snapshot(&self, _: Request<GetSnapshotRequest>) -> Result<Response<SnapshotStream>, Status> {
+        let core = self.net.core.clone();
+        let bundle = tokio::task::spawn_blocking(move || core.snapshot_bundle())
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let Some((mut snap, finals)) = bundle else {
+            return Err(Status::not_found("no snapshot yet: no checkpoint has been finalized"));
+        };
+        let recent = std::mem::take(&mut snap.recent);
+        let empty = SnapshotMessage { snapshot_json: Vec::new(), block_json: Vec::new(), finals_json: Vec::new() };
+        let mut msgs = vec![json(&snap).map(|snapshot_json| SnapshotMessage { snapshot_json, ..empty.clone() })];
+        msgs.extend(recent.iter().map(|b| json(b).map(|block_json| SnapshotMessage { block_json, ..empty.clone() })));
+        for chunk in finals.chunks(CERT_HEADERS_PER_MESSAGE) {
+            msgs.push(json(&chunk).map(|finals_json| SnapshotMessage { finals_json, ..empty.clone() }));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(msgs))))
+    }
+
     type GetFinalityStream = FinalityStream;
 
     async fn get_finality(&self, _: Request<GetFinalityRequest>) -> Result<Response<FinalityStream>, Status> {
@@ -852,6 +874,7 @@ impl NodeRpc for GrpcNode {
 }
 
 type FinalityStream = Pin<Box<dyn Stream<Item = Result<FinalityMessage, Status>> + Send>>;
+type SnapshotStream = Pin<Box<dyn Stream<Item = Result<SnapshotMessage, Status>> + Send>>;
 
 /// Requested ids, at most `max`.
 fn request_ids(ids: &[Vec<u8>], max: usize) -> Result<Vec<Id>, Status> {
@@ -957,6 +980,41 @@ fn admit_one<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// A one-off client for bootstrapping (not a gossip peer).
+async fn bootstrap_client(spec: &str, identity: &NodeIdentity) -> Result<NodeClient<Channel>, String> {
+    let (addr, pin) = parse_peer(spec);
+    let timeout = Duration::from_secs(30);
+    let (channel, _) = connect_channel(&addr, pin, identity.client_config()?, timeout, timeout).await?;
+    Ok(NodeClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES))
+}
+
+/// Fetch a peer's snapshot at its finalized boundary, with the finalized
+/// headers below it, for `LedgerStore::create_from_snapshot` (which verifies
+/// everything against the genesis before anything is used).
+pub async fn fetch_snapshot(
+    spec: &str,
+    identity: &NodeIdentity,
+) -> Result<(ql_ledger::Snapshot, Vec<ql_ledger::FinalHeader>), String> {
+    let mut client = bootstrap_client(spec, identity).await?;
+    let mut stream =
+        client.get_snapshot(GetSnapshotRequest {}).await.map_err(|e| e.message().to_string())?.into_inner();
+    let (mut snap, mut finals): (Option<ql_ledger::Snapshot>, Vec<ql_ledger::FinalHeader>) = (None, Vec::new());
+    let mut recent = Vec::new();
+    while let Some(msg) = stream.message().await.map_err(|e| e.message().to_string())? {
+        let bad = |e: serde_json::Error| format!("undecodable snapshot from peer: {e}");
+        if !msg.snapshot_json.is_empty() {
+            snap = Some(serde_json::from_slice(&msg.snapshot_json).map_err(bad)?);
+        } else if !msg.block_json.is_empty() {
+            recent.push(serde_json::from_slice::<Block>(&msg.block_json).map_err(bad)?);
+        } else {
+            finals.extend(serde_json::from_slice::<Vec<ql_ledger::FinalHeader>>(&msg.finals_json).map_err(bad)?);
+        }
+    }
+    let mut snap = snap.ok_or("peer sent no snapshot")?;
+    snap.recent = recent;
+    Ok((snap, finals))
+}
+
 /// Fetch a genesis from `addr` for bootstrapping, accepting it only if its
 /// hash equals `expected_hash` (obtained out of band from a trusted source).
 pub async fn fetch_genesis(
@@ -964,10 +1022,7 @@ pub async fn fetch_genesis(
     expected_hash: &[u8],
     identity: &NodeIdentity,
 ) -> Result<ql_ledger::Genesis, String> {
-    let (addr, pin) = parse_peer(spec);
-    let timeout = Duration::from_secs(30);
-    let (channel, _) = connect_channel(&addr, pin, identity.client_config()?, timeout, timeout).await?;
-    let mut client = NodeClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let mut client = bootstrap_client(spec, identity).await?;
     let resp = client.get_genesis(GetGenesisRequest {}).await.map_err(|e| e.message().to_string())?.into_inner();
     let genesis: ql_ledger::Genesis =
         serde_json::from_slice(&resp.genesis_json).map_err(|e| format!("bad genesis from peer: {e}"))?;
@@ -1003,6 +1058,15 @@ mod tests {
         assert!(is_misbehaviour(&LedgerError::Finality(FinalityError::NotValidator)));
         assert!(!is_misbehaviour(&LedgerError::Finality(FinalityError::Stale)), "views differ honestly");
         assert!(!is_misbehaviour(&LedgerError::Finality(FinalityError::SourceNotJustified)));
+        for policy in [
+            LedgerError::FeeTooLow { min: 1 },
+            LedgerError::ReplacementFeeTooLow { min: 1 },
+            LedgerError::PoolFull { min_rate: 1 },
+            LedgerError::SenderLimit,
+        ] {
+            assert!(!is_misbehaviour(&policy), "{policy} is local policy");
+        }
+        assert!(is_block_misbehaviour(&LedgerError::TooManyTransferBytes));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use ureq::Agent;
 
 use crate::BoxResult;
 use crate::node::Node;
-use crate::service::SubmitReceipt;
+use crate::service::{FeeQuote, SubmitReceipt};
 
 #[derive(Deserialize)]
 struct NodeAccount {
@@ -41,7 +41,16 @@ fn read<T: DeserializeOwned>(mut resp: ureq::http::Response<ureq::Body>) -> BoxR
 }
 
 /// Sign a transfer with a local wallet and submit it to the node at `url`.
-pub fn submit_transfer(node: &Node, url: &str, from: &str, password: &str, to: &str, amount: u64) -> BoxResult<SubmitReceipt> {
+/// Without `fee`, pays the node's currently suggested fee.
+pub fn submit_transfer(
+    node: &Node,
+    url: &str,
+    from: &str,
+    password: &str,
+    to: &str,
+    amount: u64,
+    fee: Option<u64>,
+) -> BoxResult<SubmitReceipt> {
     let url = url.trim_end_matches('/');
     let agent = agent();
     let state: NodeState = read(agent.get(format!("{url}/api/state")).call()?)?;
@@ -51,6 +60,13 @@ pub fn submit_transfer(node: &Node, url: &str, from: &str, password: &str, to: &
     let sender = node.wallet(from)?.address.to_hex();
     let nonce = state.accounts.iter().find(|a| a.address == sender).map_or(0, |a| a.pending_nonce);
     let recipient = node.resolve(to)?;
-    let (st, _) = node.sign_transfer(from, password, recipient, amount, &state.chain_id, nonce)?;
+    let fee = match fee {
+        Some(f) => f,
+        None => {
+            let quote: FeeQuote = read(agent.get(format!("{url}/api/fee")).call()?)?;
+            node.fee_or_default(from, &state.chain_id, None, quote.suggested_fee_per_byte)?
+        }
+    };
+    let (st, _) = node.sign_transfer(from, password, recipient, amount, fee, &state.chain_id, nonce)?;
     read(agent.post(format!("{url}/api/submit")).send_json(&st)?)
 }

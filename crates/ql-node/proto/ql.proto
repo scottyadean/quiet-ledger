@@ -35,6 +35,11 @@ service Node {
   // Certificate proving the peer's finalized checkpoint: first one message
   // per quorum link, then the block headers from height 1 in batches.
   rpc GetFinality(GetFinalityRequest) returns (stream FinalityMessage);
+
+  // State at the peer's finalized boundary, for joining without replaying
+  // history: the snapshot (without bodies), then each recent block body,
+  // then the finalized headers from height 1 in batches.
+  rpc GetSnapshot(GetSnapshotRequest) returns (stream SnapshotMessage);
 }
 
 message HandshakeRequest {
@@ -132,4 +137,14 @@ message FinalityMessage {
   bytes link_json = 1;
   // A JSON array of consecutive block headers.
   bytes headers_json = 2;
+}
+
+message GetSnapshotRequest {}
+
+// Exactly one field is set per message.
+message SnapshotMessage {
+  bytes snapshot_json = 1;
+  bytes block_json = 2;
+  // A JSON array of consecutive finalized headers.
+  bytes finals_json = 3;
 }

@@ -20,7 +20,7 @@ fn genesis(chain_id: &str, allocations: Vec<Allocation>) -> Genesis {
 }
 
 fn transfer(chain: &str, from: &Keypair, to: Address, amount: u64, nonce: u64) -> SignedTransfer {
-    let t = Transfer::new(chain, Address::of(from), to, amount, nonce);
+    let t = Transfer::new(chain, Address::of(from), to, amount, 0, nonce);
     SignedTransfer::sign(t, from).unwrap()
 }
 

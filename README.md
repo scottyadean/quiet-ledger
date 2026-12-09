@@ -47,15 +47,17 @@ cargo build --release
 ./target/release/ql balances             # replays .ql/ledger.jsonl from genesis: 90 / 10
 ./target/release/ql bench --iterations 10
 ./target/release/ql serve --mine alice --stake alice   # node + RandomX miner + validator + web UI at http://127.0.0.1:8787
-./target/release/ql transfer --from bob --to alice --amount 5 --node http://127.0.0.1:8787
+./target/release/ql transfer --from alice --to bob --amount 5 --node http://127.0.0.1:8787   # once alice's first reward matures (60 blocks)
 cargo test                               # all unit and integration tests
 ```
 
-`ql serve` runs a node: the ledger and a mempool in memory, peer sync, and the web UI. With `--mine <wallet>` (and `--mine-threads N`) it also mines, paying block rewards to that wallet. A transfer is admitted to the mempool only if it is valid after every pending transfer ahead of it, so any prefix of the pool is a valid block. Signatures are checked once on admission and again when a block arrives. The mempool caps pending transfers at 5,000 in total and 64 per sender, and it is not persisted.
+`ql serve` runs a node: the ledger, the mempool, peer sync, and the web UI. With `--mine <wallet>` (and `--mine-threads N`) it also mines, paying block rewards and fees to that wallet. See "Fees and the mempool" below.
 
-`ql transfer --node URL` signs with the local wallet and submits the signed transfer to `/api/submit`, so the node never sees the wallet password or key. Without `--node`, `ql transfer` mines its one-transfer block right there (reward to the sender, or `--miner`). That is refused while a node holds the data directory's lock (`node.lock`).
+`ql transfer --node URL` signs with the local wallet and submits the signed transfer to `/api/submit`, so the node never sees the wallet password or key. It pays the node's suggested fee unless `--fee <units>` is given. Without `--node`, `ql transfer` mines its one-transfer block right there (reward and fee to the sender, or `--miner`). That is refused while a node holds the data directory's lock (`node.lock`).
 
-Other commands: `ql wallet new <name> [--scheme slh|ml]`, `ql wallet list`, `ql init --chain-id <id> [--alloc alice=100] [--validator alice=30] [--checkpoint-interval 12] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`. Use `--data <dir>` to pick a data directory (default `.ql`).
+The demo's balances are test units (100 and 0), far below a relay fee (about 3,800 units for an ML-DSA transfer and 7,900 for SLH-DSA at the default 1 unit per byte). The demo's own transfer is mined locally with no fee, so the milestone's 90 / 10 still holds. To send through a running node, use a wallet holding mined coins, or run a local node with `--min-fee-per-byte 0`.
+
+Other commands: `ql wallet new <name> [--scheme slh|ml]`, `ql wallet list`, `ql init --chain-id <id> [--alloc alice=100] [--validator alice=30] [--checkpoint-interval 12] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`, `ql verify` (replays the whole ledger from genesis and checks it matches the snapshot). Use `--data <dir>` to pick a data directory (default `.ql`).
 
 ## Consensus: proof of work
 
@@ -109,6 +111,16 @@ RandomX keeps mining blocks. Validators fixed at genesis sign votes on checkpoin
 - **Conflicting finality:** if a node ever sees two conflicting finalized checkpoints (at least a third of the weight provably slashable), it stops following new blocks and shows the conflict in the UI. Recovery is a manual decision.
 - **Durability:** a block is validated, then appended and fsynced, then applied. If the write or fsync fails, the node keeps its previous state and refuses further blocks until it restarts; on start an unfinished final record is truncated and complete records are replayed.
 
+## Storage, snapshots and joining from a finalized checkpoint
+
+Blocks at or below the finalized checkpoint can never be replaced, so the node stops keeping them in memory:
+
+- **State commitments:** every checkpoint block's header carries `state_root`, a SHA-512 commitment to the state it builds on: every non-empty account (balance, transaction number, locked stake) and the full finality state (justified and finalized checkpoints, vote tallies, slashed validators). Blocks are rejected if it does not match. Validators only vote for blocks they have applied, so a finalized checkpoint's state is backed by two thirds of the validator weight.
+- **Pruning:** when the boundary rises, blocks below it leave memory. The node keeps their headers (for difficulty, timestamps, RandomX keys and maturity payouts) and reads bodies back from `ledger.jsonl` by offset when a peer or the UI asks. Side branches that can no longer become active are dropped.
+- **Snapshots:** the finalized headers are appended to `finals.idx` (fsynced), then `snapshot.json` is written atomically. It holds the state the boundary block builds on, the bodies of that block and the 60 before it (their miner payouts are still to be credited), and the quorum links that prove it finalized. A restart loads both, checks them against the boundary block's state root, and replays only the records above the boundary. If they are missing or do not check out, the node replays the whole ledger and rewrites them. `ql verify` checks the two paths agree.
+- **Joining fast:** `ql join --peer <url> --genesis-hash <hash> --fast` downloads the peer's snapshot and finalized headers (`GetSnapshot`) and verifies: the header hash chain from genesis, the validator certificate (two thirds of the genesis weight finalized the checkpoint), the state root against the checkpoint's header, and the recent bodies against their headers. Nothing older is replayed. The new node keeps no block bodies below that checkpoint, so it can serve snapshots and recent blocks, while full history comes from archival nodes (any node that started from genesis). The web UI's finality panel shows the storage mode and the snapshot height.
+- **Trust:** joining fast relies on the genesis hash and on at least two thirds of the validator weight being honest when the checkpoint was finalized (the same assumption finality already makes). A full join from genesis checks every block's proof of work and transactions instead.
+
 Running a validator:
 
 ```sh
@@ -121,6 +133,18 @@ The validator votes from the highest justified checkpoint to the next checkpoint
 
 Finality makes progress only while at least two thirds of the genesis weight is online and voting and miners include the votes. If voting stalls, mining continues and fork choice falls back to justification and work above the last finalized checkpoint. A miner with most of the hashpower can stall finality by refusing to include votes, but cannot reverse a finalized checkpoint. The web UI's finality panel shows the finalized and justified checkpoints, the weight voted on the current link against the two-thirds mark, each validator, and what this node's validator is doing.
 
+## Fees and the mempool
+
+- **Fees:** every transfer carries a signed `fee`. The sender pays `amount + fee`. A block's fees are added to its miner's payout and credited with the block reward 60 blocks later, so fees move existing coins and never create new ones. Consensus accepts any fee, including zero.
+- **Block space:** a block holds at most 256 transfers and 1,000,000 transfer bytes, which is about 260 ML-DSA or 125 SLH-DSA transfers. Fees are priced per byte, so the larger SLH-DSA signatures pay for the space they use.
+- **Relay policy:** a node admits and relays a transfer only if it pays at least `--min-fee-per-byte` (default 1). This is local policy: a peer relaying a lower fee gets no strike, and blocks containing low-fee transfers are still valid.
+- **Admission:** a transfer is admitted only if it is valid after every pending transfer ahead of it. Signatures are checked once on admission and again when a block arrives. The pool holds at most 5,000 transfers and 64 per sender, and drops transfers after 72 hours.
+- **Block building:** miners take the highest fee per byte first, among each sender's next transfer, so a sender's transfers stay in order. A transfer that spends coins from another pending transfer waits until that one is picked.
+- **Replace-by-fee:** a pending transfer can be replaced by one with the same sender and transaction number that pays at least 10% more, and at least one minimum relay fee more. Transfers that relied on the old one and are now underfunded are dropped.
+- **Full pool:** a transfer paying a higher fee per byte evicts the lowest-paying transfer that is last in its sender's queue. Otherwise it is refused with the fee rate it would need.
+- **Restarts:** the node saves pending transfers to `mempool.json` every 5 seconds while they change, and on Ctrl-C. On start it re-admits them with full signature checks and skips any that are no longer valid.
+- **Fee suggestion:** `/api/fee` reports the minimum fee and a suggested fee for each signature scheme. The suggestion is the minimum while everything pending fits in one block, and otherwise one more than the fee per byte at the cut-off. The web UI fills it in when the fee box is left empty.
+
 ## Running several nodes
 
 Nodes talk to each other over gRPC (`crates/ql-node/proto/ql.proto`) on TLS 1.3 with a hybrid post-quantum key exchange. Any node can mine; every node verifies, stores and relays blocks and transfers.
@@ -131,7 +155,7 @@ ql --data .qlA serve --port 8787 --p2p-port 9787 --mine alice   # prints https:/
 ql --data .qlA genesis                      # share the printed genesis hash
 
 # A new full node: fetch the genesis from a peer, accepted only if it matches the hash
-ql --data .qlB join --peer https://127.0.0.1:9787#<node-id> --genesis-hash <hash>
+ql --data .qlB join --peer https://127.0.0.1:9787#<node-id> --genesis-hash <hash> [--fast]
 ql --data .qlB serve --port 8788 --p2p-port 9788 --peer https://127.0.0.1:9787#<node-id>
 
 # Submit to any node; it is relayed to the miners and the mined block comes back to everyone
@@ -149,17 +173,17 @@ How it works:
 - **Gossip:** announce-then-fetch. New transfer, vote and evidence ids and the chain status (tip, work, justified and finalized checkpoints) are announced to every peer except the sender (batched over 100 ms). Peers fetch only transfers they have not seen and sync if behind. Pending transfers are also offered to each newly connected peer and re-offered every maintenance pass (10 s).
 - **Encoding:** ledger objects travel as JSON inside protobuf `bytes`. Receivers recompute every hash and signature from the parsed fields, so the wire encoding cannot change what is valid.
 - **Limits:** 8 MB per message, 1,024 ids per announce, 512 transfers per fetch, 100 blocks per sync request, 32 peers, 32 concurrent requests per connection, 30 s request timeout.
-- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures, stale votes and blocks that conflict with a finalized checkpoint do not count, since they happen honestly when nodes see things in a different order or follow different branches. The protocol version is 3.
+- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures, stale votes and blocks that conflict with a finalized checkpoint do not count, since they happen honestly when nodes see things in a different order or follow different branches. Fee policy failures (below the minimum fee, a full pool) do not count either. The protocol version is 5.
 
 Not done yet:
 
-- **RandomX hardening:** multi-threaded dataset build, building the next epoch's dataset during the 64-block lag, and skipping RandomX checks below a trusted checkpoint to speed up initial sync.
-- **Fees and a fee market** (transfers are free and first-come, first-served).
+- **RandomX hardening:** multi-threaded dataset build, and building the next epoch's dataset during the 64-block lag. `join --fast` already avoids re-checking proof of work below the finalized checkpoint; a full join from genesis still checks every block.
+- **Fee market refinements:** fees go entirely to the miner, so a miner can fill its own blocks with its own transfers at no net cost (block limits bound this). A burned base fee that adjusts with demand (EIP-1559 style) would close that and smooth fees, at the cost of a further consensus rule.
 - **Validator rotation:** bond and unbond transactions with an unbonding delay, so the validator set can change. The quorum denominator and the safety argument then need per-epoch validator sets, and the delay must exceed the window for detecting misbehaviour.
-- **Certificate size:** a finality certificate carries every header from genesis to the finalized checkpoint, about 100,000 headers a year. A later version should let nodes start from a trusted recent checkpoint.
-- **Protection against cheap deep forks:** a minimum-chain-work threshold and headers-first sync, so a peer cannot make a node store long low-difficulty side branches forked near genesis.
-- **Storage:** every block is kept in memory and replayed on start; it should move to an on-disk index.
-- **Peer discovery** beyond configured and connect-back peers, and persistence of pending transfers.
+- **Header growth:** finality certificates and fast joins still carry every header from genesis (about 100,000 a year, a few hundred bytes each). A later version could add a header accumulator so a joiner only needs recent headers.
+- **Protection against cheap deep forks:** finality already rejects any branch that forks below the finalized checkpoint. Before the first finalization, and above the last one, a minimum-chain-work threshold and headers-first sync would stop a peer from making a node store long low-difficulty side branches.
+- **Account storage:** accounts and recent blocks are still held in memory; very large account sets would need an on-disk state store.
+- **Peer discovery** beyond configured and connect-back peers.
 
 ## Project conventions
 

@@ -180,6 +180,22 @@ impl Scheme {
         }
     }
 
+    /// Public key length in bytes (fixed per scheme).
+    pub fn public_len(self) -> usize {
+        match self {
+            Scheme::SlhDsaSha2_128s => 32,
+            Scheme::MlDsa44 => 1312,
+        }
+    }
+
+    /// Signature length in bytes (fixed per scheme).
+    pub fn signature_len(self) -> usize {
+        match self {
+            Scheme::SlhDsaSha2_128s => 7856,
+            Scheme::MlDsa44 => 2420,
+        }
+    }
+
     /// Generate a fresh keypair from system randomness.
     pub fn generate(self) -> Result<Keypair, SchemeError> {
         let mut seed = vec![0u8; self.seed_len()];
@@ -273,6 +289,11 @@ mod tests {
         let ml = Scheme::MlDsa44.keypair_from_seed(vec![1; 32]).unwrap();
         assert_eq!(ml.public.len(), 1312);
         assert_eq!(Scheme::MlDsa44.sign(&ml.secret, b"x").unwrap().len(), 2420);
+        for scheme in Scheme::ALL {
+            let kp = scheme.keypair_from_seed(vec![1; scheme.seed_len()]).unwrap();
+            assert_eq!(kp.public.len(), scheme.public_len());
+            assert_eq!(scheme.sign(&kp.secret, b"x").unwrap().len(), scheme.signature_len());
+        }
     }
 
     #[test]

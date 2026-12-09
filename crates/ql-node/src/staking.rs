@@ -272,8 +272,8 @@ pub fn plan_vote(ledger: &Ledger, validator: &Address, journal: &[SignedVote]) -
     if target_height + VOTE_DEPTH > tip || target_height <= finality.finalized.height {
         return VotePlan::Idle;
     }
-    let Some(target_block) = ledger.block_at(target_height) else { return VotePlan::Idle };
-    let target = Checkpoint::new(target_height, target_block.id());
+    let Some(target_id) = ledger.id_at(target_height) else { return VotePlan::Idle };
+    let target = Checkpoint::new(target_height, target_id);
     if finality.tally(&source, &target).is_some_and(|t| t.voters.contains(validator)) {
         return VotePlan::Idle;
     }

@@ -9,17 +9,21 @@ mod ledger;
 mod mempool;
 pub mod pow;
 pub mod randomx;
+pub mod snapshot;
+pub mod state;
 mod store;
 mod votepool;
 
 pub use block::{
-    Allocation, Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_VOTES, MineRound,
-    PowParams, evidence_root, mine, mine_with, transfers_root, votes_root,
+    Allocation, Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_TRANSFER_BYTES,
+    MAX_BLOCK_VOTES, MineRound, PowParams, evidence_root, mine, mine_with, transfer_bytes, transfer_fees, transfers_root,
+    votes_root,
 };
 pub use error::LedgerError;
 pub use finality::{Checkpoint, FinalityCertificate, FinalityError, FinalityParams, FinalityState, SignedVote, SlashEvidence, Vote};
-pub use ledger::{Account, AddOutcome, Ledger, MAX_BLOCK_TRANSFERS, Prepared, mine_next};
-pub use mempool::{Mempool, MempoolLimits, PendingTransfer};
+pub use ledger::{Account, AddOutcome, FinalHeader, Ledger, MAX_BLOCK_TRANSFERS, Prepared, RecordLocation, mine_next};
+pub use snapshot::Snapshot;
+pub use mempool::{Mempool, MempoolLimits, PendingTransfer, SavedTransfer};
 pub use randomx::Seed;
-pub use store::{LedgerStore, RecordSink, certificate_path};
+pub use store::{LedgerStore, RecordSink, certificate_path, finals_path, mempool_path, snapshot_path};
 pub use votepool::{VoteAdmit, VotePool};

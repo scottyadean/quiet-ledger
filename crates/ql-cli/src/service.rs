@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use ql_core::{Address, SignedTransfer};
+use ql_core::{Address, Scheme, SignedTransfer};
 use ql_node::core::{CoreConfig, NodeCore, Source};
 use ql_node::mining::{Miner, MinerMode};
 use ql_node::staking::{Staker, VoteJournal};
 use ql_node::net::{NetConfig, Network};
 
 use crate::BoxResult;
-use crate::node::{DataLock, Node};
-use crate::views::{MiningView, Names, PeerView, Snapshot, StakerView, build_snapshot};
+use crate::node::{DataLock, Node, default_fee};
+use crate::views::{BlockView, MiningView, Names, PeerView, Snapshot, StakerView, block_view, build_snapshot};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SubmitReceipt {
@@ -24,8 +24,26 @@ pub struct SubmitReceipt {
     pub pending: usize,
     pub signature_bytes: usize,
     pub wire_bytes: usize,
+    pub fee: u64,
     /// Present when the node signed on the wallet's behalf (web UI).
     pub sign_ms: Option<f64>,
+}
+
+/// Fee this node relays at minimum and suggests now, per byte and per
+/// signature scheme (a transfer's size depends only on its scheme).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FeeQuote {
+    pub min_fee_per_byte: u64,
+    pub suggested_fee_per_byte: u64,
+    pub schemes: Vec<SchemeFee>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SchemeFee {
+    pub scheme: String,
+    pub wire_bytes: usize,
+    pub min_fee: u64,
+    pub suggested_fee: u64,
 }
 
 pub struct Service {
@@ -41,8 +59,14 @@ impl Service {
     /// The network is not started here; call `net().run(listener)`.
     pub fn start(node: Node, core_config: CoreConfig, net_config: NetConfig) -> BoxResult<Arc<Self>> {
         let lock = node.lock()?;
-        let store = node.open()?;
+        let store = node.open_writable(&lock)?;
+        if let Some(note) = store.open_note() {
+            println!("ledger: {note}");
+        }
         let core = NodeCore::new(store, core_config);
+        if let Some(note) = core.restore_note() {
+            println!("mempool: {note}");
+        }
         let net = Network::new(core, net_config)?;
         Ok(Arc::new(Service { node, net, miner: Mutex::new(None), staker: Mutex::new(None), _lock: lock }))
     }
@@ -84,20 +108,55 @@ impl Service {
     }
 
     fn submit_timed(&self, st: SignedTransfer, sign_ms: Option<f64>) -> BoxResult<SubmitReceipt> {
-        let (signature_bytes, wire_bytes, nonce) = (st.signature.len(), st.wire_size(), st.transfer.nonce);
+        let (signature_bytes, wire_bytes, nonce, fee) =
+            (st.signature.len(), st.wire_size(), st.transfer.nonce, st.transfer.fee);
         let id = self.core().submit(st, Source::Local)?;
         let pending = self.core().with_state(|_, m| m.len());
-        Ok(SubmitReceipt { tx_id: hex::encode(id), nonce, pending, signature_bytes, wire_bytes, sign_ms })
+        Ok(SubmitReceipt { tx_id: hex::encode(id), nonce, pending, signature_bytes, wire_bytes, fee, sign_ms })
     }
 
-    /// Web UI convenience: unlock a local wallet, sign, and submit.
-    pub fn transfer_with_password(&self, from: &str, password: &str, to: &str, amount: u64) -> BoxResult<SubmitReceipt> {
+    /// Web UI convenience: unlock a local wallet, sign, and submit. Without
+    /// `fee`, pays the currently suggested fee for the wallet's scheme.
+    pub fn transfer_with_password(
+        &self,
+        from: &str,
+        password: &str,
+        to: &str,
+        amount: u64,
+        fee: Option<u64>,
+    ) -> BoxResult<SubmitReceipt> {
         let sender = self.node.wallet(from)?.address;
         let recipient = self.node.resolve(to)?;
         let (chain_id, nonce) =
             self.core().with_state(|l, m| (l.chain_id().to_string(), m.next_nonce(l, &sender)));
-        let (st, sign_ms) = self.node.sign_transfer(from, password, recipient, amount, &chain_id, nonce)?;
+        let fee = self.node.fee_or_default(from, &chain_id, fee, self.core().suggested_fee_rate())?;
+        let (st, sign_ms) = self.node.sign_transfer(from, password, recipient, amount, fee, &chain_id, nonce)?;
         self.submit_timed(st, Some(sign_ms))
+    }
+
+    /// Minimum and suggested fees, per byte and for each allowed scheme.
+    pub fn fee_quote(&self) -> FeeQuote {
+        let (chain_id, schemes) = self.core().with_state(|l, _| (l.chain_id().to_string(), l.genesis().allowed_schemes.clone()));
+        let min_rate = self.core().config().limits.min_fee_per_byte;
+        let rate = self.core().suggested_fee_rate();
+        let fee = |scheme: Scheme| SchemeFee {
+            scheme: scheme.name().to_string(),
+            wire_bytes: SignedTransfer::estimated_wire_size(scheme, &chain_id),
+            min_fee: default_fee(scheme, &chain_id, min_rate),
+            suggested_fee: default_fee(scheme, &chain_id, rate),
+        };
+        FeeQuote { min_fee_per_byte: min_rate, suggested_fee_per_byte: rate, schemes: schemes.into_iter().map(fee).collect() }
+    }
+
+    /// One active-chain block, read from disk if its body left memory.
+    pub fn block(&self, height: u64) -> BoxResult<BlockView> {
+        let block = self
+            .core()
+            .blocks_range(height, height)?
+            .pop()
+            .ok_or_else(|| format!("no block #{height} on this node (it joined from a snapshot, or the chain is shorter)"))?;
+        let wallets = self.node.wallets()?;
+        Ok(self.core().with_state(|l, _| block_view(&Names::new(&wallets), l, &block)))
     }
 
     pub fn snapshot(&self) -> BoxResult<Snapshot> {
@@ -110,6 +169,10 @@ impl Service {
         if let Some(f) = snap.finality.as_mut() {
             (f.pending_votes, f.pending_evidence) = self.core().with_votes(|_, p| (p.len(), p.evidence().len()));
             f.needs_recovery = self.core().needs_recovery();
+            let storage = self.core().storage();
+            f.snapshot_height = storage.snapshot_height;
+            f.history_from = storage.history_from;
+            f.snapshot_error = storage.snapshot_error;
             let staker = self.staker.lock().unwrap_or_else(|e| e.into_inner());
             f.staker = staker.as_ref().map(|s| StakerView::of(&s.validator(), &s.status(), &names));
         }
@@ -143,9 +206,17 @@ mod tests {
         NetConfig::new("https://127.0.0.1:1", Arc::new(NodeIdentity::generate().unwrap()))
     }
 
+    /// No relay minimum: the demo accounts hold only a few units.
+    fn free() -> CoreConfig {
+        CoreConfig { limits: ql_ledger::MempoolLimits { min_fee_per_byte: 0, ..ql_ledger::MempoolLimits::DEFAULT }, ..CoreConfig::DEFAULT }
+    }
+
     fn started(dir: &std::path::Path) -> Arc<Service> {
-        let node = demo(dir);
-        Service::start(node, CoreConfig::DEFAULT, net_config()).unwrap()
+        started_with(dir, free())
+    }
+
+    fn started_with(dir: &std::path::Path, config: CoreConfig) -> Arc<Service> {
+        Service::start(demo(dir), config, net_config()).unwrap()
     }
 
     fn mine_one(svc: &Service) -> ql_ledger::Block {
@@ -160,9 +231,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let svc = started(dir.path());
         for _ in 0..3 {
-            svc.transfer_with_password("alice", PW, "bob", 5).unwrap();
+            svc.transfer_with_password("alice", PW, "bob", 5, None).unwrap();
         }
-        let r = svc.transfer_with_password("bob", PW, "alice", 1).unwrap();
+        let r = svc.transfer_with_password("bob", PW, "alice", 1, None).unwrap();
         assert_eq!((r.pending, r.nonce), (4, 0));
 
         let snap = svc.snapshot().unwrap();
@@ -185,7 +256,7 @@ mod tests {
         let svc = started(dir.path());
         let node = svc.node();
         let bob = node.wallet("bob").unwrap().address;
-        let (st, _) = node.sign_transfer("alice", PW, bob, 7, "ql-local", 1).unwrap();
+        let (st, _) = node.sign_transfer("alice", PW, bob, 7, 0, "ql-local", 1).unwrap();
         svc.submit(st.clone()).unwrap();
         assert!(svc.submit(st).unwrap_err().to_string().contains("already pending"));
         mine_one(&svc);
@@ -242,26 +313,65 @@ mod tests {
     }
 
     #[test]
+    fn single_blocks_load_by_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = started(dir.path());
+        let b = svc.block(1).unwrap();
+        assert_eq!((b.height, b.transfers.len()), (1, 1));
+        assert!(svc.block(99).unwrap_err().to_string().contains("no block #99"));
+        let f = svc.snapshot().unwrap().finality.unwrap();
+        assert_eq!((f.snapshot_height, f.history_from), (0, 1), "archival, nothing finalized yet");
+    }
+
+    #[test]
     fn invalid_submissions_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let svc = started(dir.path());
         let alice = svc.node().wallet("alice").unwrap().address;
         let bob = svc.node().wallet("bob").unwrap().address;
 
-        let (st, _) = svc.node().sign_transfer("alice", PW, bob, 1, "ql-local", 0).unwrap();
+        let (st, _) = svc.node().sign_transfer("alice", PW, bob, 1, 0, "ql-local", 0).unwrap();
         assert!(svc.submit(st).unwrap_err().to_string().contains("transaction number"));
-        let (st, _) = svc.node().sign_transfer("alice", PW, bob, 1, "other", 1).unwrap();
+        let (st, _) = svc.node().sign_transfer("alice", PW, bob, 1, 0, "other", 1).unwrap();
         assert!(svc.submit(st).unwrap_err().to_string().contains("wrong chain"));
-        assert!(svc.transfer_with_password("alice", PW, "bob", 91).unwrap_err().to_string().contains("insufficient"));
-        assert!(svc.transfer_with_password("alice", "nope-nope", "bob", 1).is_err());
+        assert!(svc.transfer_with_password("alice", PW, "bob", 91, None).unwrap_err().to_string().contains("insufficient"));
+        assert!(svc.transfer_with_password("alice", "nope-nope", "bob", 1, None).is_err());
 
         let bob_kp = svc.node().wallet("bob").unwrap().unlock(PW).unwrap();
-        let t = Transfer::new("ql-local", bob, alice, 1, 0);
+        let t = Transfer::new("ql-local", bob, alice, 1, 0, 0);
         let mut forged = SignedTransfer::sign(t, &bob_kp).unwrap();
         forged.transfer.sender = alice;
         forged.transfer.recipient = bob;
         assert!(svc.submit(forged).is_err());
         assert!(svc.snapshot().unwrap().mempool.is_empty());
+    }
+
+    #[test]
+    fn fees_are_quoted_charged_and_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = started_with(dir.path(), CoreConfig::DEFAULT);
+        let q = svc.fee_quote();
+        assert_eq!((q.min_fee_per_byte, q.suggested_fee_per_byte), (1, 1));
+        assert_eq!(q.schemes.len(), 2);
+        for s in &q.schemes {
+            assert_eq!((s.min_fee, s.suggested_fee), (s.wire_bytes as u64, s.wire_bytes as u64));
+        }
+        // The demo's 90 units cannot cover the default fee of about 3.8k.
+        let err = svc.transfer_with_password("alice", PW, "bob", 5, None).unwrap_err().to_string();
+        assert!(err.contains("amount plus fee"), "{err}");
+        assert!(svc.transfer_with_password("alice", PW, "bob", 5, Some(3)).unwrap_err().to_string().contains("fee too low"));
+        drop(svc);
+
+        // With no minimum, an explicit fee is charged and shown in the block.
+        let svc = Service::start(crate::node::tests::node(dir.path()), free(), net_config()).unwrap();
+        let r = svc.transfer_with_password("alice", PW, "bob", 5, Some(3)).unwrap();
+        assert_eq!(r.fee, 3);
+        assert_eq!(svc.snapshot().unwrap().mempool[0].transfer.fee, 3);
+        mine_one(&svc);
+        let b = svc.block(2).unwrap();
+        assert_eq!((b.fees, b.transfers[0].fee), (3, 3));
+        let alice = svc.snapshot().unwrap().accounts.into_iter().find(|a| a.name.as_deref() == Some("alice")).unwrap();
+        assert_eq!(alice.balance, 90 - 8);
     }
 
     #[test]

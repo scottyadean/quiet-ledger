@@ -29,6 +29,9 @@ struct TransferReq {
     password: Zeroizing<String>,
     to: String,
     amount: u64,
+    /// Default: the currently suggested fee for the wallet's scheme.
+    #[serde(default)]
+    fee: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +66,10 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+async fn block(State(svc): State<Arc<Service>>, axum::extract::Path(height): axum::extract::Path<u64>) -> Response {
+    blocking(move || svc.block(height)).await
+}
+
 async fn state(State(svc): State<Arc<Service>>) -> Response {
     blocking(move || svc.snapshot()).await
 }
@@ -74,7 +81,11 @@ async fn submit(State(svc): State<Arc<Service>>, Json(st): Json<SignedTransfer>)
 
 /// Local convenience for the web UI: the node unlocks the wallet and signs.
 async fn transfer(State(svc): State<Arc<Service>>, Json(r): Json<TransferReq>) -> Response {
-    blocking(move || svc.transfer_with_password(&r.from, &r.password, &r.to, r.amount)).await
+    blocking(move || svc.transfer_with_password(&r.from, &r.password, &r.to, r.amount, r.fee)).await
+}
+
+async fn fee(State(svc): State<Arc<Service>>) -> Response {
+    blocking(move || Ok(svc.fee_quote())).await
 }
 
 async fn bench(Json(r): Json<BenchReq>) -> Response {
@@ -103,6 +114,8 @@ pub fn router(svc: Arc<Service>, port: u16) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/state", get(state))
+        .route("/api/block/{height}", get(block))
+        .route("/api/fee", get(fee))
         .route("/api/submit", post(submit))
         .route("/api/transfer", post(transfer))
         .route("/api/bench", post(bench))

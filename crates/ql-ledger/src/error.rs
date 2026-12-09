@@ -18,8 +18,16 @@ pub enum LedgerError {
     /// An allocation's voting stake exceeds its amount.
     BadVotingStake,
     DuplicateTransfer,
-    MempoolFull,
+    /// The pool is full and the transfer's fee rate does not beat the
+    /// lowest-rate transfer that could be evicted.
+    PoolFull { min_rate: u64 },
+    /// The finality vote or evidence pool is full.
+    VotePoolFull,
     SenderLimit,
+    /// Below this node's minimum relay fee (policy, not consensus).
+    FeeTooLow { min: u64 },
+    /// A replacement for a pending transfer must raise the fee by this much.
+    ReplacementFeeTooLow { min: u64 },
     Transfer(TransferError),
     WrongChain { expected: String, got: String },
     BadNonce { expected: u64, got: u64 },
@@ -35,9 +43,13 @@ pub enum LedgerError {
     TimestampInFuture,
     BadReward { expected: u64, got: u64 },
     TooManyTransfers,
+    TooManyTransferBytes,
     TooManyVotes,
     TooManyEvidence,
     BadBodyRoot,
+    /// A checkpoint header's state root does not match, or a
+    /// non-checkpoint header carries one.
+    BadStateRoot,
     InsufficientWork,
     /// Bond and unbond are reserved for validator rotation in a later version.
     StakingDisabled,
@@ -71,12 +83,19 @@ impl fmt::Display for LedgerError {
             }
             Self::BadVotingStake => f.write_str("an allocation's voting stake exceeds its amount"),
             Self::DuplicateTransfer => f.write_str("transfer is already pending"),
-            Self::MempoolFull => f.write_str("mempool is full, try again after the next block"),
+            Self::PoolFull { min_rate } => {
+                write!(f, "mempool is full: a fee rate above {min_rate} units per byte is needed, or wait for the next block")
+            }
+            Self::VotePoolFull => f.write_str("vote pool is full, try again after the next block"),
             Self::SenderLimit => f.write_str("too many pending transfers from this sender, wait for the next block"),
+            Self::FeeTooLow { min } => write!(f, "fee too low: this node relays transfers paying at least {min} units"),
+            Self::ReplacementFeeTooLow { min } => {
+                write!(f, "a transfer with this transaction number is pending; a replacement must pay at least {min} units")
+            }
             Self::Transfer(e) => write!(f, "invalid transfer: {e}"),
             Self::WrongChain { expected, got } => write!(f, "wrong chain id: expected '{expected}', got '{got}'"),
             Self::BadNonce { expected, got } => write!(f, "bad transaction number: expected {expected}, got {got} (replay or out of order)"),
-            Self::InsufficientFunds { balance, amount } => write!(f, "insufficient funds: balance {balance}, amount {amount}"),
+            Self::InsufficientFunds { balance, amount } => write!(f, "insufficient funds: balance {balance}, amount plus fee {amount}"),
             Self::BalanceOverflow => f.write_str("recipient balance would overflow"),
             Self::BadHeight { expected, got } => write!(f, "bad block height: expected {expected}, got {got}"),
             Self::BadVersion(v) => write!(f, "unsupported block version {v}"),
@@ -88,9 +107,13 @@ impl fmt::Display for LedgerError {
             Self::TimestampInFuture => f.write_str("timestamp is too far in the future"),
             Self::BadReward { expected, got } => write!(f, "wrong block reward: expected {expected}, got {got}"),
             Self::TooManyTransfers => f.write_str("too many transfers in block"),
+            Self::TooManyTransferBytes => {
+                write!(f, "block transfers exceed {} bytes", crate::block::MAX_BLOCK_TRANSFER_BYTES)
+            }
             Self::TooManyVotes => f.write_str("too many finality votes in block"),
             Self::TooManyEvidence => f.write_str("too many slashing evidence items in block"),
             Self::BadBodyRoot => f.write_str("block body does not match the header commitments"),
+            Self::BadStateRoot => f.write_str("checkpoint state root does not match the state it builds on"),
             Self::InsufficientWork => f.write_str("proof of work does not meet the difficulty"),
             Self::StakingDisabled => {
                 f.write_str("bond and unbond are not enabled in this protocol version (genesis validators only)")

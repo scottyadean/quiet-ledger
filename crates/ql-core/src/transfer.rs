@@ -9,8 +9,8 @@ use crate::hash::{len_prefixed, sha512};
 use crate::scheme::{Keypair, Scheme, SchemeError};
 
 const ADDRESS_DOMAIN: &[u8] = b"QL-ADDR-v2";
-// v2: adds the transaction kind (transfer, bond, unbond).
-const TRANSFER_DOMAIN: &[u8] = b"QL-TRANSFER-v2";
+// v2: adds the transaction kind (transfer, bond, unbond). v3: adds the fee.
+const TRANSFER_DOMAIN: &[u8] = b"QL-TRANSFER-v3";
 const TX_ID_DOMAIN: &[u8] = b"QL-TXID-v1";
 /// 32 bytes keeps 128-bit security against quantum preimage search (Grover
 /// halves the exponent: 2^256 classical becomes 2^128). 20 bytes would give 2^80.
@@ -115,39 +115,43 @@ impl TxKind {
     }
 }
 
-/// The unsigned body of a transaction. `nonce` is the sender's transaction number.
+/// The unsigned body of a transaction. `nonce` is the sender's transaction
+/// number. The sender pays `amount + fee`; the fee goes to the block's miner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub chain_id: String,
     pub sender: Address,
     pub recipient: Address,
     pub amount: u64,
+    pub fee: u64,
     pub nonce: u64,
     #[serde(default)]
     pub kind: TxKind,
 }
 
 impl Transfer {
-    /// A plain transfer of `amount` from `sender` to `recipient`.
-    pub fn new(chain_id: impl Into<String>, sender: Address, recipient: Address, amount: u64, nonce: u64) -> Self {
-        Transfer { chain_id: chain_id.into(), sender, recipient, amount, nonce, kind: TxKind::Transfer }
+    /// A plain transfer of `amount` from `sender` to `recipient`, paying `fee`.
+    pub fn new(chain_id: impl Into<String>, sender: Address, recipient: Address, amount: u64, fee: u64, nonce: u64) -> Self {
+        Transfer { chain_id: chain_id.into(), sender, recipient, amount, fee, nonce, kind: TxKind::Transfer }
     }
 
     /// A bond or unbond of `amount` by `staker` (who is both sender and recipient).
-    pub fn staking(kind: TxKind, chain_id: impl Into<String>, staker: Address, amount: u64, nonce: u64) -> Self {
-        Transfer { chain_id: chain_id.into(), sender: staker, recipient: staker, amount, nonce, kind }
+    pub fn staking(kind: TxKind, chain_id: impl Into<String>, staker: Address, amount: u64, fee: u64, nonce: u64) -> Self {
+        Transfer { chain_id: chain_id.into(), sender: staker, recipient: staker, amount, fee, nonce, kind }
     }
 
     /// Deterministic byte encoding that is signed:
-    /// domain || kind (u8) || len(chain_id) || chain_id || sender || recipient || amount (u64 BE) || nonce (u64 BE)
+    /// domain || kind (u8) || len(chain_id) || chain_id || sender || recipient
+    /// || amount (u64 BE) || fee (u64 BE) || nonce (u64 BE)
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(TRANSFER_DOMAIN.len() + 5 + self.chain_id.len() + 2 * ADDRESS_LEN + 16);
+        let mut out = Vec::with_capacity(TRANSFER_DOMAIN.len() + 5 + self.chain_id.len() + 2 * ADDRESS_LEN + 24);
         out.extend_from_slice(TRANSFER_DOMAIN);
         out.push(self.kind.tag());
         out.extend_from_slice(&len_prefixed(self.chain_id.as_bytes()));
         out.extend_from_slice(&self.sender.0);
         out.extend_from_slice(&self.recipient.0);
         out.extend_from_slice(&self.amount.to_be_bytes());
+        out.extend_from_slice(&self.fee.to_be_bytes());
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out
     }
@@ -268,10 +272,29 @@ impl SignedTransfer {
         self.wire_bytes().len()
     }
 
+    /// Fee per byte, rounded down.
+    pub fn fee_rate(&self) -> u64 {
+        crate::supply::fee_rate(self.transfer.fee, self.wire_size())
+    }
+
+    /// Size a transfer on `chain_id` signed with `scheme` will have, known
+    /// before signing (keys and signatures have fixed lengths per scheme),
+    /// so a wallet can price its fee first.
+    pub fn estimated_wire_size(scheme: Scheme, chain_id: &str) -> usize {
+        let zero = Address([0; ADDRESS_LEN]);
+        let body = Transfer::new(chain_id, zero, zero, 0, 0, 0).signing_bytes().len();
+        body + 1 + wire_field_len(scheme.public_len()) + wire_field_len(scheme.signature_len())
+    }
+
     /// Transfer id: SHA-512 over the wire encoding.
     pub fn id(&self) -> [u8; 64] {
         sha512(&[TX_ID_DOMAIN, &self.wire_bytes()])
     }
+}
+
+/// Length of a length-prefixed field holding `n` bytes.
+fn wire_field_len(n: usize) -> usize {
+    len_prefixed(&[]).len() + n
 }
 
 #[cfg(test)]
@@ -285,7 +308,7 @@ mod tests {
     }
 
     fn transfer(from: &Keypair, to: &Keypair) -> Transfer {
-        Transfer::new("ql-test", Address::of(from), Address::of(to), 10, 0)
+        Transfer::new("ql-test", Address::of(from), Address::of(to), 10, 3, 0)
     }
 
     #[test]
@@ -325,6 +348,7 @@ mod tests {
             Transfer { sender: t.recipient, ..t.clone() },
             Transfer { recipient: t.sender, ..t.clone() },
             Transfer { amount: 11, ..t.clone() },
+            Transfer { fee: 4, ..t.clone() },
             Transfer { nonce: 1, ..t.clone() },
             Transfer { kind: TxKind::Bond, ..t.clone() },
         ];
@@ -348,6 +372,19 @@ mod tests {
         let mut st = SignedTransfer::sign(transfer(&a, &b), &a).unwrap();
         st.transfer.amount = 1000;
         assert_eq!(st.verify(), Err(TransferError::BadSignature));
+        let mut st = SignedTransfer::sign(transfer(&a, &b), &a).unwrap();
+        st.transfer.fee = 0;
+        assert_eq!(st.verify(), Err(TransferError::BadSignature), "the fee is signed");
+    }
+
+    #[test]
+    fn estimated_size_matches_signed_size() {
+        for scheme in Scheme::ALL {
+            let (a, b) = (kp(scheme, 1), kp(scheme, 2));
+            let st = SignedTransfer::sign(transfer(&a, &b), &a).unwrap();
+            assert_eq!(SignedTransfer::estimated_wire_size(scheme, "ql-test"), st.wire_size(), "{}", scheme.name());
+            assert_eq!(st.fee_rate(), 3 / st.wire_size() as u64);
+        }
     }
 
     #[test]
@@ -375,7 +412,7 @@ mod tests {
     fn staking_kinds_must_target_the_sender() {
         let (a, b) = (kp(Scheme::MlDsa44, 1), kp(Scheme::MlDsa44, 2));
         for kind in [TxKind::Bond, TxKind::Unbond] {
-            let st = SignedTransfer::sign(Transfer::staking(kind, "ql-test", Address::of(&a), 5, 0), &a).unwrap();
+            let st = SignedTransfer::sign(Transfer::staking(kind, "ql-test", Address::of(&a), 5, 0, 0), &a).unwrap();
             assert_eq!(st.verify(), Ok(()));
             assert!(kind.is_staking());
             let elsewhere = Transfer { kind, ..transfer(&a, &b) };
@@ -387,10 +424,10 @@ mod tests {
 
     #[test]
     fn kind_defaults_to_transfer_in_json() {
-        let json = r#"{"chain_id":"c","sender":"0000000000000000000000000000000000000000000000000000000000000001","recipient":"0000000000000000000000000000000000000000000000000000000000000002","amount":1,"nonce":0}"#;
+        let json = r#"{"chain_id":"c","sender":"0000000000000000000000000000000000000000000000000000000000000001","recipient":"0000000000000000000000000000000000000000000000000000000000000002","amount":1,"fee":0,"nonce":0}"#;
         let t: Transfer = serde_json::from_str(json).unwrap();
         assert_eq!(t.kind, TxKind::Transfer);
-        let bond = Transfer::staking(TxKind::Bond, "c", t.sender, 1, 0);
+        let bond = Transfer::staking(TxKind::Bond, "c", t.sender, 1, 0, 0);
         assert!(serde_json::to_string(&bond).unwrap().contains(r#""kind":"bond""#));
     }
 

@@ -14,17 +14,20 @@ use crate::finality::{FinalityParams, SignedVote, SlashEvidence};
 use crate::pow::{meets_difficulty, pow_hash};
 use crate::randomx::Seed;
 
-// v5: RandomX proof of work, finality settings and validator stake.
-const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v5";
-const HEADER_DOMAIN: &[u8] = b"QL-HEADER-v3";
+// v6: checkpoint headers commit to state (v5 added finality, v4 RandomX).
+const GENESIS_DOMAIN: &[u8] = b"QL-GENESIS-v7";
+const HEADER_DOMAIN: &[u8] = b"QL-HEADER-v4";
 const TRANSFERS_DOMAIN: &[u8] = b"QL-TRANSFERS-v1";
 const VOTES_DOMAIN: &[u8] = b"QL-VOTES-v1";
 const EVIDENCE_DOMAIN: &[u8] = b"QL-EVIDENCES-v1";
-/// 3: commits to finality votes and slashing evidence (2 was RandomX
-/// without finality, 1 was SHA-256d).
-pub const HEADER_VERSION: u32 = 3;
+/// 4: checkpoint headers commit to state (3 added votes and evidence, 2 was
+/// RandomX without finality, 1 was SHA-256d).
+pub const HEADER_VERSION: u32 = 4;
 /// Most finality votes in one block.
 pub const MAX_BLOCK_VOTES: usize = 64;
+/// Most transfer bytes (sum of `SignedTransfer::wire_size`) in one block:
+/// about 260 ML-DSA or 125 SLH-DSA transfers. Fees are priced per byte.
+pub const MAX_BLOCK_TRANSFER_BYTES: usize = 1_000_000;
 /// Most slashing evidence items in one block.
 pub const MAX_BLOCK_EVIDENCE: usize = 16;
 
@@ -133,6 +136,10 @@ pub struct BlockHeader {
     /// Commitment to the ordered list of slashing evidence ids.
     #[serde(with = "ql_core::hex_bytes")]
     pub evidence_root: Vec<u8>,
+    /// On checkpoint heights, `state::state_root` of the state this block
+    /// builds on (after its parent); empty otherwise.
+    #[serde(with = "ql_core::hex_bytes")]
+    pub state_root: Vec<u8>,
     pub nonce: u64,
 }
 
@@ -140,7 +147,7 @@ impl BlockHeader {
     /// Deterministic encoding hashed for both the id and the proof of work.
     /// The nonce is last so a miner can rewrite only the final 8 bytes.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_DOMAIN.len() + 4 + 8 + 68 + 8 + 8 + 32 + 8 + 3 * 68 + 8);
+        let mut out = Vec::with_capacity(HEADER_DOMAIN.len() + 4 + 8 + 68 + 8 + 8 + 32 + 8 + 4 * 68 + 8);
         out.extend_from_slice(HEADER_DOMAIN);
         out.extend_from_slice(&self.version.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
@@ -152,6 +159,7 @@ impl BlockHeader {
         out.extend_from_slice(&len_prefixed(&self.transfers_root));
         out.extend_from_slice(&len_prefixed(&self.votes_root));
         out.extend_from_slice(&len_prefixed(&self.evidence_root));
+        out.extend_from_slice(&len_prefixed(&self.state_root));
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out
     }
@@ -191,6 +199,17 @@ fn ids_root(domain: &[u8], ids: &[[u8; 64]]) -> Vec<u8> {
 }
 
 /// Commitment to the ordered transfer ids.
+/// Total wire bytes of `transfers`.
+pub fn transfer_bytes(transfers: &[SignedTransfer]) -> usize {
+    transfers.iter().map(SignedTransfer::wire_size).sum()
+}
+
+/// Total fees `transfers` pay, saturating (each fee is covered by its
+/// sender's balance, so the real sum is bounded by the supply).
+pub fn transfer_fees(transfers: &[SignedTransfer]) -> u64 {
+    transfers.iter().fold(0u64, |sum, st| sum.saturating_add(st.transfer.fee))
+}
+
 pub fn transfers_root(transfers: &[SignedTransfer]) -> Vec<u8> {
     ids_root(TRANSFERS_DOMAIN, &transfers.iter().map(SignedTransfer::id).collect::<Vec<_>>())
 }
@@ -289,6 +308,7 @@ mod tests {
             transfers_root: transfers_root(&[]),
             votes_root: votes_root(&[]),
             evidence_root: evidence_root(&[]),
+            state_root: Vec::new(),
             nonce: 0,
         }
     }
@@ -346,6 +366,7 @@ mod tests {
             BlockHeader { transfers_root: vec![0; 64], ..base.clone() },
             BlockHeader { votes_root: vec![0; 64], ..base.clone() },
             BlockHeader { evidence_root: vec![0; 64], ..base.clone() },
+            BlockHeader { state_root: vec![0; 64], ..base.clone() },
             BlockHeader { nonce: 1, ..base.clone() },
         ];
         for v in variants {

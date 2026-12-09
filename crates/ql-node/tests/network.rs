@@ -17,7 +17,7 @@ use ql_ledger::{
 };
 use ql_node::core::{CoreConfig, NodeCore, Source, now_secs, work_to_bytes};
 use ql_node::mining::{Miner, MinerMode};
-use ql_node::net::{MAX_MESSAGE_BYTES, NetConfig, Network, PROTOCOL_VERSION, fetch_genesis};
+use ql_node::net::{MAX_MESSAGE_BYTES, NetConfig, Network, PROTOCOL_VERSION, fetch_genesis, fetch_snapshot};
 use ql_node::staking::{Staker, VoteJournal, journal_path};
 use ql_node::proto::node_server::{Node as NodeRpc, NodeServer};
 use ql_node::proto::*;
@@ -41,7 +41,7 @@ fn genesis(chain_id: &str) -> Genesis {
         pow: PowParams { target_block_secs: 1, initial_difficulty: 4 },
         finality: FinalityParams { checkpoint_interval: 2 },
         timestamp: 1_700_000_000, // fixed, so every node builds the same genesis
-        allocations: vec![Allocation::new(addr(1), 1_000)],
+        allocations: vec![Allocation::new(addr(1), 1_000_000)],
     }
 }
 
@@ -74,8 +74,19 @@ fn mine_on(n: &TestNode, parent: &BlockId, votes: Vec<SignedVote>, miner: u8, sk
     block
 }
 
+/// The default minimum relay fee for a test (ML-DSA) transfer.
+fn relay_fee() -> u64 {
+    let size = SignedTransfer::estimated_wire_size(Scheme::MlDsa44, CHAIN);
+    ql_core::supply::fee_for(ql_ledger::MempoolLimits::DEFAULT.min_fee_per_byte, size).unwrap()
+}
+
+/// A transfer paying the default minimum relay fee.
 fn signed(from: u8, to: u8, amount: u64, nonce: u64) -> SignedTransfer {
-    let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, nonce);
+    signed_fee(from, to, amount, relay_fee(), nonce)
+}
+
+fn signed_fee(from: u8, to: u8, amount: u64, fee: u64, nonce: u64) -> SignedTransfer {
+    let tr = Transfer::new(CHAIN, addr(from), addr(to), amount, fee, nonce);
     SignedTransfer::sign(tr, &kp(from)).unwrap()
 }
 
@@ -138,7 +149,15 @@ impl Drop for TestNode {
 async fn start(genesis: Genesis, peers: &[&str]) -> TestNode {
     let dir = tempfile::tempdir().unwrap();
     let store = LedgerStore::create(dir.path().join("ledger.jsonl"), genesis).unwrap();
-    let core = NodeCore::new(store, CoreConfig::DEFAULT);
+    start_with(store, dir, peers).await
+}
+
+async fn start_with(store: LedgerStore, dir: tempfile::TempDir, peers: &[&str]) -> TestNode {
+    start_configured(store, dir, peers, CoreConfig::DEFAULT).await
+}
+
+async fn start_configured(store: LedgerStore, dir: tempfile::TempDir, peers: &[&str], config: CoreConfig) -> TestNode {
+    let core = NodeCore::new(store, config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = format!("https://{}", listener.local_addr().unwrap());
     let mut cfg = NetConfig::new(&addr, Arc::new(NodeIdentity::generate().unwrap()));
@@ -303,10 +322,41 @@ impl NodeRpc for Malicious {
     async fn get_evidence(&self, _: Request<GetEvidenceRequest>) -> Result<Response<GetEvidenceResponse>, Status> {
         Ok(Response::new(GetEvidenceResponse { evidence_json: vec![] }))
     }
+    type GetSnapshotStream = Pin<Box<dyn Stream<Item = Result<SnapshotMessage, Status>> + Send>>;
+    async fn get_snapshot(&self, _: Request<GetSnapshotRequest>) -> Result<Response<Self::GetSnapshotStream>, Status> {
+        Err(Status::unimplemented(""))
+    }
     type GetFinalityStream = Pin<Box<dyn Stream<Item = Result<FinalityMessage, Status>> + Send>>;
     async fn get_finality(&self, _: Request<GetFinalityRequest>) -> Result<Response<Self::GetFinalityStream>, Status> {
         Err(Status::unimplemented(""))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn below_minimum_fee_transfers_are_not_relayed_and_cost_the_sender_no_strike() {
+    // A relays free transfers; B (the default policy) does not.
+    let dir = tempfile::tempdir().unwrap();
+    let store = LedgerStore::create(dir.path().join("ledger.jsonl"), genesis(CHAIN)).unwrap();
+    let free = CoreConfig { limits: ql_ledger::MempoolLimits { min_fee_per_byte: 0, ..ql_ledger::MempoolLimits::DEFAULT }, ..CoreConfig::DEFAULT };
+    let a = start_configured(store, dir, &[], free).await;
+    let b = start(genesis(CHAIN), &[&a.addr]).await;
+    wait_until(10, "b connected to a", || b.net.peers().iter().any(|p| p.addr == a.addr)).await;
+
+    a.core().submit(signed_fee(1, 2, 10, 0, 0), Source::Local).unwrap();
+    a.core().submit(signed_fee(1, 2, 10, relay_fee(), 1), Source::Local).unwrap();
+    // The paying transfer needs the free one first, so B rejects both, but
+    // only for policy and nonce reasons: neither is a strike.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.core().with_state(|_, m| m.len()), 0);
+    assert!(b.net.peers().iter().all(|p| p.strikes == 0), "policy differences are not misbehaviour");
+
+    // Fee policy is local: a block that includes the free transfer is valid
+    // for B, which syncs it.
+    a.mine_one(9);
+    assert_eq!(a.core().with_state(|l, _| l.block_at(1).unwrap().transfers.len()), 2);
+    wait_until(15, "b syncs a's block", || b.core().tip() == a.core().tip()).await;
+    assert_eq!(balance(&b, 2), 20);
+    assert!(b.net.peers().iter().all(|p| p.strikes == 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -415,7 +465,7 @@ async fn late_joiner_recovers_the_finalized_checkpoint_after_its_votes_were_orph
     // And refuses a branch that crosses it.
     let fork_parent = cp(&a, 1).id;
     let crossing = a.core().with_state(|l, _| {
-        let ts = l.block(&fork_parent).unwrap().header.timestamp + 9;
+        let ts = l.header_at(1).unwrap().timestamp + 9; // block 1's body is pruned; its header is kept
         let mut h = l.header_for(&fork_parent, addr(3), ts, &[], &[], &[]);
         h.nonce = ql_ledger::mine(&h, &l.seed_after(&fork_parent), 0, u64::MAX).unwrap();
         Block::new(h, vec![])
@@ -428,7 +478,7 @@ fn worst_case_block_fits_the_message_limit() {
     // Largest signatures (SLH-DSA) everywhere, at every per-block limit.
     let slh = Scheme::SlhDsaSha2_128s;
     let (k1, k2) = (slh.keypair_from_seed(vec![1; slh.seed_len()]).unwrap(), slh.keypair_from_seed(vec![2; slh.seed_len()]).unwrap());
-    let st = SignedTransfer::sign(Transfer::new(CHAIN, Address::of(&k1), Address::of(&k2), u64::MAX, u64::MAX), &k1).unwrap();
+    let st = SignedTransfer::sign(Transfer::new(CHAIN, Address::of(&k1), Address::of(&k2), u64::MAX, u64::MAX, u64::MAX), &k1).unwrap();
     let c = |h: u64| Checkpoint::new(h, [0xab; 64]);
     let v = |s: u64, t: u64| {
         SignedVote::sign(Vote { genesis_id: [0xcd; 64], validator: Address::of(&k1), source: c(s), target: c(t) }, &k1).unwrap()
@@ -445,4 +495,38 @@ fn worst_case_block_fits_the_message_limit() {
     };
     let bytes = serde_json::to_vec(&block).unwrap().len();
     assert!(bytes + 1024 < MAX_MESSAGE_BYTES, "worst-case block is {bytes} bytes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_node_joins_from_a_snapshot_and_follows_the_chain() {
+    let g = validator_genesis();
+    let a = start(g.clone(), &[]).await;
+    a.start_staking();
+    a.start_mining(9);
+    wait_until(90, "a snapshot exists on A", || {
+        a.core().snapshot_bundle().ok().flatten().is_some_and(|(s, _)| s.boundary.height >= 4)
+    })
+    .await;
+
+    let me = NodeIdentity::generate().unwrap();
+    let (snap, finals) = fetch_snapshot(&a.addr, &me).await.unwrap();
+    let boundary = snap.boundary;
+    // A forged state is refused before anything is written.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.jsonl");
+    let mut forged = snap.clone();
+    forged.accounts[0].1.balance += 1;
+    assert!(LedgerStore::create_from_snapshot(&path, g.clone(), finals.clone(), forged).is_err());
+    assert!(!path.exists());
+
+    let store = LedgerStore::create_from_snapshot(&path, g, finals, snap).unwrap();
+    assert_eq!(store.ledger().boundary(), boundary);
+    assert_eq!(store.ledger().height(), boundary.height, "no blocks above the snapshot yet");
+    let d = start_with(store, dir, &[&a.addr]).await;
+    // It syncs above the snapshot and keeps following new blocks and finality.
+    let goal = a.finalized() + 4;
+    wait_until(90, "joiner follows A past a newer finalized checkpoint", || d.finalized() >= goal).await;
+    a.stop_mining();
+    wait_until(15, "same tip", || same_tip(&[&a, &d])).await;
+    assert_eq!(d.core().storage().history_from, boundary.height.saturating_sub(60).max(1), "history only from the snapshot window");
 }
