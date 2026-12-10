@@ -4,6 +4,7 @@ mod keystore;
 mod metrics;
 mod node;
 mod password;
+mod phrase;
 mod service;
 mod views;
 mod wallet;
@@ -22,7 +23,10 @@ use ql_node::mining::MinerMode;
 use ql_node::net::{NetConfig, fetch_genesis, fetch_snapshot};
 
 use crate::node::{ChainSpec, Node, Receipt, parse_allocation, run_demo};
-use crate::password::{WALLET_ENV, read_password};
+use zeroize::Zeroizing;
+
+use crate::password::{PASSPHRASE_ENV, WALLET_ENV, read_password, read_secret};
+use crate::phrase::{PHRASE_ENV, PHRASE_WORDS, numbered};
 use crate::service::{Service, SubmitReceipt};
 
 pub type BoxResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -208,12 +212,64 @@ enum ValidatorCmd {
 
 #[derive(Subcommand)]
 enum WalletCmd {
+    /// Create a wallet with a new 24-word seed phrase (shown once).
     New {
         name: String,
         #[arg(long, default_value = "slh")]
         scheme: Scheme,
+        /// Also protect the phrase with a passphrase (QL_PASSPHRASE or a prompt).
+        /// Restoring then needs both; a forgotten passphrase loses the coins.
+        #[arg(long)]
+        passphrase: bool,
     },
+    /// Rebuild a wallet from its seed phrase (read from QL_PHRASE or a hidden prompt).
+    Restore {
+        name: String,
+        #[arg(long, default_value = "slh")]
+        scheme: Scheme,
+        /// Account index under the phrase (0 for the wallet `new` created).
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+        #[arg(long)]
+        passphrase: bool,
+    },
+    /// Another account from an existing wallet's phrase, same password.
+    Derive {
+        name: String,
+        #[arg(long)]
+        from: String,
+        /// Defaults to the source wallet's scheme.
+        #[arg(long)]
+        scheme: Option<Scheme>,
+        /// Defaults to the next index no local wallet of this phrase uses.
+        #[arg(long)]
+        account: Option<u32>,
+    },
+    /// Show a wallet's seed phrase.
+    Phrase { name: String },
     List,
+}
+
+/// Read the optional passphrase for `new`/`restore`.
+fn read_passphrase(wanted: bool, confirm: bool) -> BoxResult<Zeroizing<String>> {
+    if !wanted {
+        return Ok(Zeroizing::new(String::new()));
+    }
+    let p = read_secret(PASSPHRASE_ENV, "Seed phrase passphrase", confirm)?;
+    if p.is_empty() {
+        return Err("empty passphrase; leave out --passphrase instead".into());
+    }
+    Ok(p)
+}
+
+fn print_phrase(name: &str, words: &str, passphrase: bool) {
+    println!("\nSeed phrase - write these {PHRASE_WORDS} words down in order and keep them offline.");
+    println!("Anyone with them controls the coins; without them a lost wallet file cannot be recovered.");
+    if passphrase {
+        println!("Restoring also needs the passphrase you chose.");
+    }
+    println!("\n{}", *numbered(words));
+    println!("Show them again with `ql wallet phrase {name}`.");
 }
 
 /// Base units as a decimal coin amount, e.g. 10013580322 -> "100.13580322".
@@ -275,14 +331,38 @@ fn print_balances(node: &Node) -> BoxResult<()> {
 fn run(cli: Cli) -> BoxResult<()> {
     let node = Node::new(&cli.data);
     match cli.cmd {
-        Cmd::Wallet { cmd: WalletCmd::New { name, scheme } } => {
+        Cmd::Wallet { cmd: WalletCmd::New { name, scheme, passphrase } } => {
             let pw = read_password(WALLET_ENV, &format!("New password for '{name}'"), true)?;
-            let w = node.create_wallet(&name, scheme, &pw)?;
+            let pp = read_passphrase(passphrase, true)?;
+            let (w, words) = node.create_wallet(&name, scheme, &pw, &pp)?;
             println!("created wallet '{}' ({}) address {}", w.name, w.scheme.name(), w.address);
+            print_phrase(&w.name, &words, passphrase);
+        }
+        Cmd::Wallet { cmd: WalletCmd::Restore { name, scheme, account, passphrase } } => {
+            let words = read_secret(PHRASE_ENV, &format!("Seed phrase ({PHRASE_WORDS} words)"), false)?;
+            let pp = read_passphrase(passphrase, false)?;
+            let pw = read_password(WALLET_ENV, &format!("New password for '{name}'"), true)?;
+            let w = node.restore_wallet(&name, &words, &pp, scheme, account, &pw)?;
+            println!("restored wallet '{}' ({}, account {account}) address {}", w.name, w.scheme.name(), w.address);
+        }
+        Cmd::Wallet { cmd: WalletCmd::Derive { name, from, scheme, account } } => {
+            let pw = read_password(WALLET_ENV, &format!("Password for '{from}'"), false)?;
+            let w = node.derive_wallet(&name, &from, &pw, scheme, account)?;
+            let acct = w.account.unwrap_or_default();
+            println!("created wallet '{}' ({}, account {acct} of the phrase behind '{from}') address {}", w.name, w.scheme.name(), w.address);
+        }
+        Cmd::Wallet { cmd: WalletCmd::Phrase { name } } => {
+            let pw = read_password(WALLET_ENV, &format!("Password for '{name}'"), false)?;
+            let words = node.wallet_phrase(&name, &pw)?;
+            print!("{}", *numbered(&words));
         }
         Cmd::Wallet { cmd: WalletCmd::List } => {
             for w in node.wallets()? {
-                println!("{:<10} {:<18} {}", w.name, w.scheme.name(), w.address);
+                let backup = match (&w.phrase_id, w.account) {
+                    (Some(id), Some(a)) => format!("phrase {id} account {a}"),
+                    _ => "no phrase".to_string(),
+                };
+                println!("{:<10} {:<18} {} {backup}", w.name, w.scheme.name(), w.address);
             }
         }
         Cmd::Init { chain_id, allocs, validators, checkpoint_interval, allow, block_secs, initial_difficulty } => {

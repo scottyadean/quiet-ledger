@@ -12,8 +12,8 @@ use tonic::{Request, Response, Status};
 use ql_core::{Address, Keypair, Scheme, SignedTransfer, Transfer};
 use ql_ledger::finality::Vote;
 use ql_ledger::{
-    Allocation, Block, BlockHeader, BlockId, Checkpoint, FinalityParams, Genesis, LedgerError, LedgerStore, PowParams,
-    SignedVote, SlashEvidence,
+    Activation, Allocation, Block, BlockHeader, BlockId, Checkpoint, FinalityParams, Genesis, LedgerError, LedgerStore,
+    PowParams, Rules, Schedule, SignedVote, SlashEvidence,
 };
 use ql_node::core::{CoreConfig, NodeCore, Source, now_secs, work_to_bytes};
 use ql_node::mining::{Miner, MinerMode};
@@ -287,6 +287,7 @@ impl NodeRpc for Malicious {
     async fn handshake(&self, _: Request<HandshakeRequest>) -> Result<Response<HandshakeResponse>, Status> {
         Ok(Response::new(HandshakeResponse {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             chain_id: self.genesis.chain_id.clone(),
             genesis_hash: self.genesis.hash(),
             height: 1,
@@ -357,6 +358,30 @@ async fn below_minimum_fee_transfers_are_not_relayed_and_cost_the_sender_no_stri
     wait_until(15, "b syncs a's block", || b.core().tip() == a.core().tip()).await;
     assert_eq!(balance(&b, 2), 20);
     assert!(b.net.peers().iter().all(|p| p.strikes == 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_an_upgrade_stops_at_it_warns_and_strikes_no_one() {
+    // A runs a release with a version-5 upgrade at height 3; B does not know it.
+    let dir = tempfile::tempdir().unwrap();
+    let v2 = Rules { header_version: Rules::V1.header_version + 1, ..Rules::V1 };
+    let schedule =
+        Schedule::new(vec![Activation { height: 1, rules: Rules::V1 }, Activation { height: 3, rules: v2 }]).unwrap();
+    let store = LedgerStore::create_with_schedule(dir.path().join("ledger.jsonl"), genesis(CHAIN), schedule).unwrap();
+    let a = start_with(store, dir, &[]).await;
+    let b = start(genesis(CHAIN), &[&a.addr]).await;
+    wait_until(10, "b connected to a", || b.net.peers().iter().any(|p| p.addr == a.addr)).await;
+    for _ in 0..4 {
+        a.mine_one(9);
+    }
+    wait_until(15, "b reaches the activation height and notices", || b.core().upgrade_notice().is_some()).await;
+    assert_eq!(b.height(), 2, "b follows up to the last block its rules cover");
+    let notice = b.core().upgrade_notice().unwrap();
+    assert_eq!((notice.height, notice.version, notice.max_known), (3, 5, 4));
+    assert!(notice.message().contains("upgrade required"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(b.net.peers().iter().all(|p| p.strikes == 0), "an upgraded peer is not misbehaving");
+    assert!(a.core().upgrade_notice().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

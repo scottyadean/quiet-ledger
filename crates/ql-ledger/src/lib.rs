@@ -9,6 +9,7 @@ mod ledger;
 mod mempool;
 pub mod pow;
 pub mod randomx;
+mod rules;
 pub mod snapshot;
 pub mod state;
 mod store;
@@ -25,5 +26,6 @@ pub use ledger::{Account, AddOutcome, FinalHeader, Ledger, MAX_BLOCK_TRANSFERS, 
 pub use snapshot::Snapshot;
 pub use mempool::{Mempool, MempoolLimits, PendingTransfer, SavedTransfer};
 pub use randomx::Seed;
+pub use rules::{Activation, Rules, Schedule, schedule_for};
 pub use store::{LedgerStore, RecordSink, certificate_path, finals_path, mempool_path, snapshot_path};
 pub use votepool::{VoteAdmit, VotePool};

@@ -607,6 +607,7 @@ function renderFinality(s) {
   const alerts = [
     f.halted ? `<div class="alert">Halted: ${esc(f.halted)}. Two conflicting checkpoints are both finalized; at least a third of the validator weight signed conflicting votes. This node stopped following new blocks.</div>` : "",
     f.needs_recovery ? `<div class="alert">Ledger write failed: ${esc(f.needs_recovery)}. Restart the node to recover.</div>` : "",
+    s.upgrade_required ? `<div class="alert">${esc(s.upgrade_required)}.</div>` : "",
   ].join("");
   const stat = (k, v, sub) => `<div class="rx-stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
   const link = f.current_link;

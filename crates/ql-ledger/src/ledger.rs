@@ -21,8 +21,7 @@ use ql_core::supply::{block_reward, credit, debit, total_debit, within_cap};
 use ql_core::{Address, SignedTransfer, TxKind};
 
 use crate::block::{
-    Block, BlockHeader, BlockId, Genesis, HEADER_VERSION, MAX_BLOCK_EVIDENCE, MAX_BLOCK_TRANSFER_BYTES, MAX_BLOCK_VOTES,
-    evidence_root, transfer_bytes, transfer_fees, transfers_root, votes_root,
+    Block, BlockHeader, BlockId, Genesis, evidence_root, transfer_bytes, transfer_fees, transfers_root, votes_root,
 };
 use crate::error::LedgerError;
 use crate::finality::{
@@ -34,6 +33,7 @@ use crate::pow::{
     seed_height, seed_key,
 };
 use crate::randomx::Seed;
+use crate::rules::{Rules, Schedule, schedule_for};
 use crate::snapshot::Snapshot;
 use crate::state::state_root;
 
@@ -50,15 +50,19 @@ pub(crate) enum SignatureCheck {
 
 /// Apply one transfer to `overlay`, reading accounts missing from the overlay
 /// from `base`. Shared by block validation and the mempool so both enforce
-/// exactly the same rules.
+/// exactly the same rules. `rules` are those of the block the transfer goes in.
 pub(crate) fn apply_transfer_rules(
     genesis: &Genesis,
+    rules: &Rules,
     overlay: &mut BTreeMap<Address, Account>,
     base: &dyn Fn(&Address) -> Account,
     st: &SignedTransfer,
     sig: SignatureCheck,
 ) -> Result<(), LedgerError> {
     let t = &st.transfer;
+    check_kind(rules, t.kind)?;
+    // Only plain transfers have account rules so far; an upgrade enabling
+    // another kind must add its rules here.
     if t.kind != TxKind::Transfer {
         return Err(LedgerError::StakingDisabled);
     }
@@ -90,12 +94,17 @@ pub(crate) fn apply_transfer_rules(
     Ok(())
 }
 
+/// Whether the rules let blocks carry this transaction kind.
+fn check_kind(rules: &Rules, kind: TxKind) -> Result<(), LedgerError> {
+    if rules.allows(kind) { Ok(()) } else { Err(LedgerError::StakingDisabled) }
+}
+
 /// Consensus limits on a block's transfers: count and total bytes.
-fn check_transfer_limits(transfers: &[SignedTransfer]) -> Result<(), LedgerError> {
-    if transfers.len() > MAX_BLOCK_TRANSFERS {
+fn check_transfer_limits(transfers: &[SignedTransfer], rules: &Rules) -> Result<(), LedgerError> {
+    if transfers.len() > rules.max_block_transfers {
         return Err(LedgerError::TooManyTransfers);
     }
-    if transfer_bytes(transfers) > MAX_BLOCK_TRANSFER_BYTES {
+    if transfer_bytes(transfers) > rules.max_block_transfer_bytes {
         return Err(LedgerError::TooManyTransferBytes);
     }
     Ok(())
@@ -204,6 +213,8 @@ type Undo = Vec<(Address, Option<Account>)>;
 pub struct Ledger {
     genesis: Genesis,
     genesis_id: BlockId,
+    /// Consensus rules by height, from this release's upgrade schedule.
+    schedule: Schedule,
     validators: ValidatorSet,
     genesis_finality: Arc<FinalityState>,
     entries: HashMap<BlockId, Entry>,
@@ -247,8 +258,15 @@ fn rank(e: Option<&Entry>, genesis: &FinalityState) -> (u64, u128) {
 }
 
 impl Ledger {
-    /// Validate a genesis and create the ledger at height 0.
+    /// Validate a genesis and create the ledger at height 0, with this
+    /// release's upgrade schedule for the chain.
     pub fn new(genesis: Genesis) -> Result<Self, LedgerError> {
+        let schedule = schedule_for(&genesis.id());
+        Self::with_schedule(genesis, schedule)
+    }
+
+    /// `new` with an explicit upgrade schedule (tests and local chains).
+    pub fn with_schedule(genesis: Genesis, schedule: Schedule) -> Result<Self, LedgerError> {
         if genesis.chain_id.is_empty() {
             return Err(LedgerError::EmptyChainId);
         }
@@ -293,6 +311,7 @@ impl Ledger {
         Ok(Ledger {
             genesis,
             genesis_id,
+            schedule,
             validators,
             boundary: genesis_finality.finalized,
             genesis_finality,
@@ -317,6 +336,20 @@ impl Ledger {
 
     pub fn genesis_id(&self) -> BlockId {
         self.genesis_id
+    }
+
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    /// The rules for a block at `height`.
+    pub fn rules_at(&self, height: u64) -> &Rules {
+        self.schedule.rules_at(height)
+    }
+
+    /// The rules for the next block on the active chain (mempool and templates).
+    pub fn next_rules(&self) -> &Rules {
+        self.rules_at(self.height() + 1)
     }
 
     pub fn chain_id(&self) -> &str {
@@ -429,6 +462,18 @@ impl Ledger {
 
     pub fn contains(&self, id: &BlockId) -> bool {
         *id == self.genesis_id || self.entries.contains_key(id) || self.final_index.contains_key(id)
+    }
+
+    /// Whether `header` builds on a stored block at the right height and
+    /// difficulty with real proof of work. Used for headers this node's
+    /// rules cannot validate (a newer version): valid work shows the chain
+    /// really upgraded, which is costly to fake.
+    pub fn has_valid_work(&self, header: &BlockHeader) -> bool {
+        let parent = prev_id(header);
+        self.contains(&parent)
+            && header.height == self.height_of(&parent) + 1
+            && header.difficulty == self.difficulty_after(&parent)
+            && meets_difficulty(&header.pow_hash(&self.seed_after(&parent)), header.difficulty)
     }
 
     /// Number of stored blocks, including side branches and finalized headers.
@@ -874,12 +919,13 @@ impl Ledger {
     /// block. Blocks above B are added afterwards as usual.
     pub fn restore(
         genesis: Genesis,
+        schedule: Schedule,
         mut finals: Vec<FinalHeader>,
         snap: &Snapshot,
         check_certificate: bool,
     ) -> Result<Ledger, LedgerError> {
         let bad = |m: &str| LedgerError::Corrupt { line: 0, msg: format!("snapshot: {m}") };
-        let mut l = Ledger::new(genesis)?;
+        let mut l = Ledger::with_schedule(genesis, schedule)?;
         if snap.genesis_id != l.genesis_id {
             return Err(bad("belongs to another genesis"));
         }
@@ -887,7 +933,7 @@ impl Ledger {
         if b.height == 0 || finals.len() as u64 != b.height - 1 {
             return Err(bad("finalized headers do not end just below the boundary"));
         }
-        check_final_chain(&l.genesis, l.genesis_id, &finals)?;
+        check_final_chain(&l.genesis, &l.schedule, l.genesis_id, &finals)?;
         let block = snap.boundary_block().ok_or_else(|| bad("no boundary block"))?.clone();
         if block.id() != b.id || prev_of(&block) != finals.last().map_or(l.genesis_id, |f| f.header.id()) {
             return Err(bad("boundary block does not follow the headers"));
@@ -967,7 +1013,7 @@ impl Ledger {
     ) -> BlockHeader {
         let height = self.height_of(parent) + 1;
         BlockHeader {
-            version: HEADER_VERSION,
+            version: self.rules_at(height).header_version,
             height,
             prev_id: parent.to_vec(),
             timestamp,
@@ -1017,10 +1063,11 @@ impl Ledger {
         evidence: &[SlashEvidence],
         now: u64,
     ) -> Result<BlockHeader, LedgerError> {
-        check_transfer_limits(transfers)?;
+        let rules = self.next_rules();
+        check_transfer_limits(transfers, rules)?;
         let mut overlay = BTreeMap::new();
         for st in transfers {
-            apply_transfer_rules(&self.genesis, &mut overlay, &|a| self.account(a), st, SignatureCheck::AlreadyVerified)?;
+            apply_transfer_rules(&self.genesis, rules, &mut overlay, &|a| self.account(a), st, SignatureCheck::AlreadyVerified)?;
         }
         let tip = self.tip_id();
         let timestamp = now.max(self.median_time_after(&tip) + 1);
@@ -1030,7 +1077,7 @@ impl Ledger {
     /// Check a single transfer would be accepted on top of the current tip.
     pub fn check_transfer(&self, st: &SignedTransfer) -> Result<(), LedgerError> {
         let mut overlay = BTreeMap::new();
-        apply_transfer_rules(&self.genesis, &mut overlay, &|a| self.account(a), st, SignatureCheck::Verify)
+        apply_transfer_rules(&self.genesis, self.next_rules(), &mut overlay, &|a| self.account(a), st, SignatureCheck::Verify)
     }
 
     // ---- adding blocks ----
@@ -1078,10 +1125,9 @@ impl Ledger {
         };
         self.check_boundary(&id, &parent, parent_height + 1)?;
         let pow_hash = self.check_header(&block, &parent, parent_height, now)?;
+        let rules = self.rules_at(parent_height + 1);
         for st in &block.transfers {
-            if st.transfer.kind != TxKind::Transfer {
-                return Err(LedgerError::StakingDisabled);
-            }
+            check_kind(rules, st.transfer.kind)?;
             st.verify()?;
         }
 
@@ -1179,9 +1225,8 @@ impl Ledger {
         now: Option<u64>,
     ) -> Result<[u8; 32], LedgerError> {
         let h = &block.header;
-        if h.version != HEADER_VERSION {
-            return Err(LedgerError::BadVersion(h.version));
-        }
+        let rules = self.rules_at(parent_height + 1);
+        check_version(&self.schedule, rules, h.version)?;
         if h.height != parent_height + 1 {
             return Err(LedgerError::BadHeight { expected: parent_height + 1, got: h.height });
         }
@@ -1201,11 +1246,11 @@ impl Ledger {
         if h.reward != reward {
             return Err(LedgerError::BadReward { expected: reward, got: h.reward });
         }
-        check_transfer_limits(&block.transfers)?;
-        if block.votes.len() > MAX_BLOCK_VOTES {
+        check_transfer_limits(&block.transfers, rules)?;
+        if block.votes.len() > rules.max_block_votes {
             return Err(LedgerError::TooManyVotes);
         }
-        if block.evidence.len() > MAX_BLOCK_EVIDENCE {
+        if block.evidence.len() > rules.max_block_evidence {
             return Err(LedgerError::TooManyEvidence);
         }
         if !block.body_matches_header() {
@@ -1244,8 +1289,9 @@ impl Ledger {
             let balance = credit(acct.balance, payout).ok_or(LedgerError::BalanceOverflow)?;
             overlay.insert(miner, Account { balance, ..acct });
         }
+        let rules = self.rules_at(height);
         for st in &block.transfers {
-            apply_transfer_rules(&self.genesis, &mut overlay, &base, st, SignatureCheck::AlreadyVerified)?;
+            apply_transfer_rules(&self.genesis, rules, &mut overlay, &base, st, SignatureCheck::AlreadyVerified)?;
         }
         Ok(overlay)
     }
@@ -1368,15 +1414,36 @@ fn cert_chain(
     links
 }
 
+/// A header version is the one `rules` require; a version newer than the
+/// whole schedule means the chain upgraded past this release.
+fn check_version(schedule: &Schedule, rules: &Rules, version: u32) -> Result<(), LedgerError> {
+    if version == rules.header_version {
+        return Ok(());
+    }
+    let max_known = schedule.max_header_version();
+    if version > max_known {
+        return Err(LedgerError::UnknownVersion { got: version, max_known });
+    }
+    Err(LedgerError::BadVersion(version))
+}
+
 /// Check that finalized headers 1..=n link from genesis, with consistent
-/// cumulative work, issuance and rewards.
-fn check_final_chain(genesis: &Genesis, genesis_id: BlockId, finals: &[FinalHeader]) -> Result<(), LedgerError> {
+/// cumulative work, issuance, rewards and header versions.
+fn check_final_chain(
+    genesis: &Genesis,
+    schedule: &Schedule,
+    genesis_id: BlockId,
+    finals: &[FinalHeader],
+) -> Result<(), LedgerError> {
     let bad = |m: String| LedgerError::Corrupt { line: 0, msg: format!("finalized headers: {m}") };
     let (mut prev, mut work, mut generated) = (genesis_id, 0u128, genesis.allocated());
     for (i, f) in finals.iter().enumerate() {
         let h = &f.header;
         if h.height != i as u64 + 1 || prev_id(h) != prev {
             return Err(bad(format!("header {} does not link", i + 1)));
+        }
+        if h.version != schedule.rules_at(h.height).header_version {
+            return Err(bad(format!("version at {}", h.height)));
         }
         if h.reward != block_reward(generated, genesis.pow.target_block_secs) {
             return Err(bad(format!("reward at {}", h.height)));
@@ -1607,11 +1674,12 @@ mod tests {
         let slh = Scheme::SlhDsaSha2_128s;
         let k = slh.keypair_from_seed(vec![1; slh.seed_len()]).unwrap();
         let st = SignedTransfer::sign(Transfer::new(CHAIN, Address::of(&k), addr(2), 1, 0, 0), &k).unwrap();
-        let fits = MAX_BLOCK_TRANSFER_BYTES / st.wire_size();
-        assert!(fits < MAX_BLOCK_TRANSFERS, "bytes bind before the count for SLH-DSA");
-        assert_eq!(check_transfer_limits(&vec![st.clone(); fits]), Ok(()));
-        assert_eq!(check_transfer_limits(&vec![st; fits + 1]), Err(LedgerError::TooManyTransferBytes));
-        assert_eq!(check_transfer_limits(&vec![signed(1, 2, 1, 0); MAX_BLOCK_TRANSFERS + 1]), Err(LedgerError::TooManyTransfers));
+        let r = &Rules::V1;
+        let fits = r.max_block_transfer_bytes / st.wire_size();
+        assert!(fits < r.max_block_transfers, "bytes bind before the count for SLH-DSA");
+        assert_eq!(check_transfer_limits(&vec![st.clone(); fits], r), Ok(()));
+        assert_eq!(check_transfer_limits(&vec![st; fits + 1], r), Err(LedgerError::TooManyTransferBytes));
+        assert_eq!(check_transfer_limits(&vec![signed(1, 2, 1, 0); r.max_block_transfers + 1], r), Err(LedgerError::TooManyTransfers));
     }
 
     #[test]
@@ -2260,5 +2328,103 @@ mod state_root_tests {
         };
         assert_eq!(outcome, Err(LedgerError::BadStateRoot), "fails when the branch is applied");
         assert_eq!(l.tip_id(), tip, "previous chain restored");
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::test_util::*;
+    use super::*;
+    use crate::rules::test_util::upgrade_at;
+
+    /// Re-mine `b` after its header was edited, so only the edit is wrong.
+    fn remined(l: &Ledger, mut b: Block) -> Block {
+        b.header.nonce = crate::block::mine(&b.header, &l.seed_after(&prev_of(&b)), 0, u64::MAX).unwrap();
+        b
+    }
+
+    fn with_version(l: &Ledger, b: &Block, version: u32) -> Block {
+        let mut b = b.clone();
+        b.header.version = version;
+        remined(l, b)
+    }
+
+    #[test]
+    fn each_block_carries_the_version_of_its_height() {
+        let mut l = Ledger::with_schedule(genesis(&[]), upgrade_at(3, 1)).unwrap();
+        mine_to(&mut l, 2);
+        assert_eq!(l.header_at(2).unwrap().version, 4);
+        let tip = l.block_at(2).cloned();
+        let v5 = mine_child(&l, tip.as_ref(), vec![], 9, 0);
+        assert_eq!(v5.header.version, 5, "templates use the rules at their height");
+        let v4 = with_version(&l, &v5, 4);
+        assert_eq!(l.add_block(v4, None), Err(LedgerError::BadVersion(4)), "old version after activation");
+        l.add_block(v5, None).unwrap();
+
+        let mut early = Ledger::with_schedule(genesis(&[]), upgrade_at(3, 1)).unwrap();
+        let b1 = mine_child(&early, None, vec![], 9, 0);
+        assert_eq!(early.add_block(with_version(&early, &b1, 5), None), Err(LedgerError::BadVersion(5)), "new version too early");
+        early.add_block(b1, None).unwrap();
+    }
+
+    #[test]
+    fn limits_switch_at_the_activation_height() {
+        let mut l = Ledger::with_schedule(genesis(&[(1, 1_000)]), upgrade_at(3, 1)).unwrap();
+        let two = |n: u64| vec![signed(1, 2, 1, n), signed(1, 2, 1, n + 1)];
+        mine_on(&mut l, two(0), 9);
+        mine_on(&mut l, two(2), 9);
+        assert_eq!(l.next_rules().max_block_transfers, 1);
+        assert_eq!(l.template(addr(9), &two(4), &[], &[], T0).unwrap_err(), LedgerError::TooManyTransfers);
+        let tip = l.block_at(2).cloned();
+        let mut b = mine_child(&l, tip.as_ref(), vec![signed(1, 2, 1, 4)], 9, 0);
+        b.transfers = two(4);
+        b.header.transfers_root = transfers_root(&b.transfers);
+        assert_eq!(l.add_block(remined(&l, b), None), Err(LedgerError::TooManyTransfers));
+        mine_on(&mut l, vec![signed(1, 2, 1, 4)], 9);
+        assert_eq!(l.height(), 3);
+    }
+
+    #[test]
+    fn a_node_without_the_upgrade_reports_an_unknown_version() {
+        let mut new = Ledger::with_schedule(genesis(&[]), upgrade_at(3, 1)).unwrap();
+        mine_to(&mut new, 3);
+        let mut old = Ledger::new(genesis(&[])).unwrap();
+        assert_eq!(old.genesis_id(), new.genesis_id(), "the schedule is not part of the genesis");
+        for h in 1..=2 {
+            old.add_block(new.block_at(h).unwrap().clone(), None).unwrap();
+        }
+        let b3 = new.block_at(3).unwrap().clone();
+        assert_eq!(old.add_block(b3.clone(), None), Err(LedgerError::UnknownVersion { got: 5, max_known: 4 }));
+        assert!(old.has_valid_work(&b3.header), "the upgraded block carries real work");
+        let mut orphan = b3.header.clone();
+        orphan.prev_id = vec![1; 64];
+        assert!(!old.has_valid_work(&orphan), "unknown parent");
+        let mut easy = b3.header;
+        easy.difficulty = 1;
+        assert!(!old.has_valid_work(&easy), "wrong difficulty");
+    }
+
+    #[test]
+    fn finalized_headers_must_carry_their_heights_version() {
+        let g = genesis(&[]);
+        let schedule = upgrade_at(2, 1);
+        let mut l = Ledger::with_schedule(g.clone(), schedule.clone()).unwrap();
+        mine_to(&mut l, 3);
+        let finals: Vec<FinalHeader> = (1..=3)
+            .map(|h| {
+                let header = l.header_at(h).unwrap().clone();
+                FinalHeader {
+                    cumulative_work: (1..=h).map(|i| l.header_at(i).unwrap().difficulty as u128).sum(),
+                    generated: g.allocated() + (1..=h).map(|i| l.header_at(i).unwrap().reward).sum::<u64>(),
+                    header,
+                    pow_hash: Vec::new(),
+                    payout: 0,
+                    location: None,
+                }
+            })
+            .collect();
+        assert_eq!(check_final_chain(&g, &schedule, l.genesis_id(), &finals), Ok(()));
+        let r = check_final_chain(&g, &Schedule::initial(), l.genesis_id(), &finals);
+        assert!(matches!(r, Err(LedgerError::Corrupt { ref msg, .. }) if msg.contains("version at 2")), "{r:?}");
     }
 }

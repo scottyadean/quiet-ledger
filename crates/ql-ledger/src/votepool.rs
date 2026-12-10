@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use ql_core::Address;
 
-use crate::block::{Block, MAX_BLOCK_EVIDENCE, MAX_BLOCK_VOTES};
+use crate::block::Block;
 use crate::error::LedgerError;
 use crate::finality::{FinalityError, SignedVote, SlashEvidence};
 use crate::ledger::Ledger;
@@ -139,12 +139,13 @@ impl VotePool {
     /// order, each checked against the finality state the earlier picks
     /// produce, so the selection is valid as a block.
     pub fn select(&self, ledger: &Ledger) -> (Vec<SignedVote>, Vec<SlashEvidence>) {
+        let rules = ledger.next_rules();
         let mut state = ledger.finality().clone();
         let mut evidence: Vec<&SlashEvidence> = self.evidence.iter().collect();
         evidence.sort_by_key(|e| e.id());
         let mut picked_ev = Vec::new();
         for ev in evidence {
-            if picked_ev.len() == MAX_BLOCK_EVIDENCE {
+            if picked_ev.len() == rules.max_block_evidence {
                 break;
             }
             if ledger.check_evidence(ev).is_ok() && state.slash(ev.validator()).is_ok() {
@@ -156,7 +157,7 @@ impl VotePool {
         let interval = ledger.genesis().finality.checkpoint_interval;
         let mut picked = Vec::new();
         for sv in votes {
-            if picked.len() == MAX_BLOCK_VOTES {
+            if picked.len() == rules.max_block_votes {
                 break;
             }
             if let Ok(w) = ledger.check_vote_on(&ledger.tip_id(), &state, sv) {

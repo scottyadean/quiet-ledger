@@ -39,9 +39,21 @@ use crate::proto::{
 use crate::seen::Id;
 use crate::tls::{NodeIdentity, PeerIdentity, connect_channel, incoming, normalize_addr, parse_peer};
 
-/// 4: snapshots for joining at a finalized checkpoint, and checkpoint state
-/// roots in headers (3 added finality votes, evidence and certificates).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: handshakes carry the oldest version a node still talks to, so releases
+/// can overlap during an upgrade (5 added transfer fees, 4 snapshots and
+/// checkpoint state roots, 3 finality votes, evidence and certificates).
+pub const PROTOCOL_VERSION: u32 = 6;
+/// Oldest peer protocol version this release talks to. Raise it only when a
+/// message format changes incompatibly; consensus upgrades by height do not
+/// need it raised.
+pub const MIN_PEER_PROTOCOL_VERSION: u32 = 6;
+
+/// Whether two nodes can talk: each speaks at least the other's minimum.
+/// A minimum of 0 (a peer that does not send one) means only its own version.
+pub fn versions_compatible(ours: u32, our_min: u32, theirs: u32, their_min: u32) -> bool {
+    let their_min = if their_min == 0 { theirs } else { their_min };
+    theirs >= our_min && ours >= their_min
+}
 /// Largest gRPC message accepted or sent. A 256-transfer SLH-DSA block is ~2 MB.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ANNOUNCE_IDS: usize = 1024;
@@ -255,6 +267,7 @@ impl Network {
         let tip = self.core.tip();
         HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PEER_PROTOCOL_VERSION,
             chain_id: g.chain_id.clone(),
             genesis_hash: g.hash(),
             height: tip.height,
@@ -296,11 +309,13 @@ impl Network {
         peer_is_ahead(&status, tip.rank(), tip.finalized.height)
     }
 
-    /// Refuse peers on another protocol version, chain or genesis.
-    pub fn check_identity(&self, version: u32, chain_id: &str, genesis_hash: &[u8]) -> Result<(), String> {
+    /// Refuse peers on an incompatible protocol version, another chain or genesis.
+    pub fn check_identity(&self, version: u32, min_version: u32, chain_id: &str, genesis_hash: &[u8]) -> Result<(), String> {
         let g = self.core.genesis();
-        if version != PROTOCOL_VERSION {
-            return Err(format!("protocol version {version}, expected {PROTOCOL_VERSION}"));
+        if !versions_compatible(PROTOCOL_VERSION, MIN_PEER_PROTOCOL_VERSION, version, min_version) {
+            return Err(format!(
+                "protocol version {version} (talks to {min_version} and up), this node is {PROTOCOL_VERSION} (talks to {MIN_PEER_PROTOCOL_VERSION} and up)"
+            ));
         }
         if chain_id != g.chain_id {
             return Err(format!("chain '{chain_id}', expected '{}'", g.chain_id));
@@ -355,7 +370,7 @@ impl Network {
             .await
             .map_err(|e| format!("handshake with {addr} failed: {}", e.message()))?
             .into_inner();
-        self.check_identity(resp.protocol_version, &resp.chain_id, &resp.genesis_hash)
+        self.check_identity(resp.protocol_version, resp.min_protocol_version, &resp.chain_id, &resp.genesis_hash)
             .map_err(|e| format!("refusing {addr}: {e}"))?;
 
         let status = PeerStatus {
@@ -494,7 +509,12 @@ impl Network {
                     }
                     Err(LedgerError::DuplicateBlock) => {}
                     Err(e) => {
-                        if is_block_misbehaviour(&e) {
+                        // A newer-rules block with real work means the peer
+                        // upgraded, not that it misbehaved (the core has logged
+                        // the upgrade notice). Stop syncing from it this round.
+                        let upgraded =
+                            matches!(e, LedgerError::UnknownVersion { .. }) && self.core.upgrade_notice().is_some();
+                        if is_block_misbehaviour(&e) && !upgraded {
                             self.strike(addr, &format!("invalid block: {e}"));
                         }
                         return Err(format!("block rejected: {e}"));
@@ -746,7 +766,7 @@ impl NodeRpc for GrpcNode {
         }
         let req = req.into_inner();
         self.net
-            .check_identity(req.protocol_version, &req.chain_id, &req.genesis_hash)
+            .check_identity(req.protocol_version, req.min_protocol_version, &req.chain_id, &req.genesis_hash)
             .map_err(Status::failed_precondition)?;
         // Connect back so gossip flows both ways, pinned to the caller's identity:
         // the address it gave must be served by the same node. The peer limit
@@ -764,6 +784,7 @@ impl NodeRpc for GrpcNode {
         let ours = self.net.handshake_request();
         Ok(Response::new(HandshakeResponse {
             protocol_version: ours.protocol_version,
+            min_protocol_version: ours.min_protocol_version,
             chain_id: ours.chain_id,
             genesis_hash: ours.genesis_hash,
             height: ours.height,
@@ -1040,6 +1061,18 @@ pub async fn fetch_genesis(
 mod tests {
     use super::*;
     use ql_core::TransferError;
+
+    #[test]
+    fn protocol_versions_overlap_by_minimum() {
+        assert!(versions_compatible(6, 6, 6, 6));
+        assert!(versions_compatible(7, 6, 6, 6), "a newer node still talks to the old minimum");
+        assert!(versions_compatible(6, 6, 7, 6), "and the old node to it");
+        assert!(!versions_compatible(7, 7, 6, 6), "below our minimum");
+        assert!(!versions_compatible(6, 6, 8, 7), "we are below theirs");
+        assert!(!versions_compatible(6, 6, 5, 0), "an old peer without a minimum");
+        assert!(!versions_compatible(6, 5, 7, 0), "a peer without a minimum talks only its own version");
+        assert!(versions_compatible(6, 5, 6, 0));
+    }
 
     #[test]
     fn misbehaviour_classification() {

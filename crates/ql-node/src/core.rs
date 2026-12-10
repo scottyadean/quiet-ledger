@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use ql_core::{Address, SignedTransfer};
 use ql_ledger::{
     AddOutcome, Block, BlockHeader, BlockId, Checkpoint, FinalityCertificate, Genesis, Ledger, LedgerError, LedgerStore,
-    MAX_BLOCK_TRANSFER_BYTES, MAX_BLOCK_TRANSFERS, Mempool, MempoolLimits, Seed, SignedVote, SlashEvidence, VoteAdmit, VotePool, mine,
+    Mempool, MempoolLimits, Seed, SignedVote, SlashEvidence, VoteAdmit, VotePool, mine,
 };
 
 use crate::seen::{Id, SeenSet};
@@ -80,6 +80,25 @@ pub struct Storage {
     pub snapshot_error: Option<String>,
 }
 
+/// Peers are building blocks with a header version newer than this node's
+/// rules: the chain upgraded and this release cannot follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeNotice {
+    pub height: u64,
+    pub version: u32,
+    pub max_known: u32,
+    pub peer: String,
+}
+
+impl UpgradeNotice {
+    pub fn message(&self) -> String {
+        format!(
+            "peers are producing version-{} blocks from height {}; this node's rules stop at version {} - upgrade required",
+            self.version, self.height, self.max_known
+        )
+    }
+}
+
 /// Main-chain tip summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tip {
@@ -116,6 +135,8 @@ pub struct NodeCore {
     saved_generation: AtomicU64,
     /// What restoring the saved mempool did at startup, for the operator.
     restore_note: Option<String>,
+    /// Set once a peer serves a valid-work block from rules this release lacks.
+    upgrade_notice: Mutex<Option<UpgradeNotice>>,
 }
 
 /// Re-admit the transfers saved before the last shutdown. Returns a note
@@ -162,7 +183,32 @@ impl NodeCore {
             generation: AtomicU64::new(0),
             saved_generation: AtomicU64::new(0),
             restore_note,
+            upgrade_notice: Mutex::new(None),
         })
+    }
+
+    /// Whether peers have moved to rules this release does not know.
+    pub fn upgrade_notice(&self) -> Option<UpgradeNotice> {
+        self.upgrade_notice.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record a block whose version is newer than this node's rules, if it
+    /// carries real proof of work on a block we have (so it cannot be faked
+    /// cheaply). Logs the first time. Returns whether a notice is now set.
+    fn note_unknown_version(&self, header: &BlockHeader, max_known: u32, source: &Source) -> bool {
+        let Source::Peer(peer) = source else {
+            return false;
+        };
+        if !self.state().store.ledger().has_valid_work(header) {
+            return false;
+        }
+        let mut notice = self.upgrade_notice.lock().unwrap_or_else(|e| e.into_inner());
+        if notice.is_none() {
+            let n = UpgradeNotice { height: header.height, version: header.version, max_known, peer: peer.clone() };
+            eprintln!("{}", n.message());
+            *notice = Some(n);
+        }
+        true
     }
 
     /// What restoring the saved mempool did at startup, if there was one.
@@ -204,7 +250,9 @@ impl NodeCore {
 
     /// Fee per byte likely to get a transfer into the next block.
     pub fn suggested_fee_rate(&self) -> u64 {
-        self.state().mempool.suggested_fee_rate(MAX_BLOCK_TRANSFERS, MAX_BLOCK_TRANSFER_BYTES)
+        let s = self.state();
+        let rules = s.store.ledger().next_rules();
+        s.mempool.suggested_fee_rate(rules.max_block_transfers, rules.max_block_transfer_bytes)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -414,7 +462,14 @@ impl NodeCore {
             for id in block.transfers.iter().map(SignedTransfer::id).chain(block.votes.iter().map(SignedVote::id)) {
                 seen.insert(id);
             }
-            let outcome = store.add_block(block.clone(), Some(now_secs()))?;
+            let outcome = match store.add_block(block.clone(), Some(now_secs())) {
+                Err(e @ LedgerError::UnknownVersion { max_known, .. }) => {
+                    drop(guard);
+                    self.note_unknown_version(&block.header, max_known, &source);
+                    return Err(e);
+                }
+                other => other?,
+            };
             let evidence: Vec<Id> = votes.observe_block(store.ledger(), &block).iter().map(SlashEvidence::id).collect();
             let undone: &[Block] = match &outcome {
                 AddOutcome::Reorganized { undone, .. } => undone,
@@ -447,7 +502,8 @@ impl NodeCore {
         if let Some(h) = ledger.halted() {
             return Err(LedgerError::Halted(h.to_string()));
         }
-        let transfers = s.mempool.select(ledger, MAX_BLOCK_TRANSFERS, MAX_BLOCK_TRANSFER_BYTES);
+        let rules = ledger.next_rules();
+        let transfers = s.mempool.select(ledger, rules.max_block_transfers, rules.max_block_transfer_bytes);
         let (votes, evidence) = s.votes.select(ledger);
         let header = ledger.template(miner, &transfers, &votes, &evidence, now_secs())?;
         let seed = ledger.seed_after(&ledger.tip_id());

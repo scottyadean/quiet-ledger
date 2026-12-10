@@ -340,6 +340,10 @@ pub struct Snapshot {
     /// This node's TLS identity (hash of its certificate).
     pub node_id: String,
     pub peers: Vec<PeerView>,
+    /// Header version the next block must carry (0 before genesis).
+    pub rules_version: u32,
+    /// Set when peers produce blocks from rules this release lacks.
+    pub upgrade_required: Option<String>,
 }
 
 pub struct Names<'a>(BTreeMap<Address, &'a Wallet>);
@@ -560,6 +564,8 @@ pub fn empty_snapshot(wallets: &[Wallet]) -> Snapshot {
         p2p_addr: String::new(),
         node_id: String::new(),
         peers: Vec::new(),
+        rules_version: 0,
+        upgrade_required: None,
     }
 }
 
@@ -647,6 +653,8 @@ pub fn build_snapshot(ledger: &Ledger, mempool: Option<&Mempool>, wallets: &[Wal
         p2p_addr: String::new(),
         node_id: String::new(),
         peers: Vec::new(),
+        rules_version: ledger.next_rules().header_version,
+        upgrade_required: None,
     }
 }
 

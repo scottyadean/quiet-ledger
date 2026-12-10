@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use crate::block::{Block, Genesis};
 use crate::error::LedgerError;
+use crate::rules::{Schedule, schedule_for};
 use crate::finality::FinalityCertificate;
 use crate::ledger::{AddOutcome, FinalHeader, Ledger, RecordLocation};
 use crate::mempool::SavedTransfer;
@@ -123,11 +124,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LedgerError> {
 impl LedgerStore {
     /// Create a new ledger file. Fails if the file already exists.
     pub fn create(path: impl AsRef<Path>, genesis: Genesis) -> Result<Self, LedgerError> {
+        let schedule = schedule_for(&genesis.id());
+        Self::create_with_schedule(path, genesis, schedule)
+    }
+
+    /// `create` with an explicit upgrade schedule (tests and local chains).
+    pub fn create_with_schedule(
+        path: impl AsRef<Path>,
+        genesis: Genesis,
+        schedule: Schedule,
+    ) -> Result<Self, LedgerError> {
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             return Err(LedgerError::Io(format!("{} already exists", path.display())));
         }
-        let ledger = Ledger::new(genesis)?;
+        let ledger = Ledger::with_schedule(genesis, schedule)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -159,25 +170,35 @@ impl LedgerStore {
     /// Only the process holding the data directory's lock may do this: it
     /// may truncate an unfinished record and writes snapshot files.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        Self::open_with(path.as_ref(), true, true)
+        Self::open_with(path.as_ref(), true, true, None)
+    }
+
+    /// `open` with an explicit upgrade schedule instead of the compiled one
+    /// for the chain (tests and local chains).
+    pub fn open_with_schedule(path: impl AsRef<Path>, schedule: Schedule) -> Result<Self, LedgerError> {
+        Self::open_with(path.as_ref(), true, true, Some(schedule))
     }
 
     /// Open without writing anything (for reading while a node runs): an
     /// unfinished final record is ignored rather than truncated, and
     /// snapshots are used but never written. Do not add blocks to it.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        Self::open_with(path.as_ref(), true, false)
+        Self::open_with(path.as_ref(), true, false, None)
     }
 
     /// Open by replaying every block from genesis, ignoring (and not
     /// touching) any snapshot: an audit of the snapshot path (`ql verify`).
     pub fn open_full_replay(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        Self::open_with(path.as_ref(), false, false)
+        Self::open_with(path.as_ref(), false, false, None)
     }
 
     /// Load `finals.idx` and `snapshot.json` and rebuild the ledger at the
     /// snapshot's boundary. `None` if there is no snapshot.
-    fn try_restore(path: &Path, genesis: &Genesis) -> Option<Result<(Ledger, Snapshot), LedgerError>> {
+    fn try_restore(
+        path: &Path,
+        genesis: &Genesis,
+        schedule: &Schedule,
+    ) -> Option<Result<(Ledger, Snapshot), LedgerError>> {
         let snap_path = snapshot_path(path);
         if !snap_path.exists() {
             return None;
@@ -191,12 +212,17 @@ impl LedgerStore {
                 .take(want)
                 .map(|l| serde_json::from_str::<FinalHeader>(l).map_err(|e| corrupt(0, e)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let ledger = Ledger::restore(genesis.clone(), finals, &snap, false)?;
+            let ledger = Ledger::restore(genesis.clone(), schedule.clone(), finals, &snap, false)?;
             Ok((ledger, snap))
         })())
     }
 
-    fn open_with(path: &Path, use_snapshot: bool, write: bool) -> Result<Self, LedgerError> {
+    fn open_with(
+        path: &Path,
+        use_snapshot: bool,
+        write: bool,
+        schedule: Option<Schedule>,
+    ) -> Result<Self, LedgerError> {
         let path = path.to_path_buf();
         let bytes = std::fs::read(&path)?;
         let complete = complete_prefix_len(&bytes);
@@ -211,7 +237,8 @@ impl LedgerStore {
 
         let (_, first) = lines.next().ok_or_else(|| corrupt(1, "empty file"))?;
         let genesis: Genesis = serde_json::from_str(first).map_err(|e| corrupt(1, e))?;
-        let restored = if use_snapshot { Self::try_restore(&path, &genesis) } else { None };
+        let schedule = schedule.unwrap_or_else(|| schedule_for(&genesis.id()));
+        let restored = if use_snapshot { Self::try_restore(&path, &genesis, &schedule) } else { None };
         let (mut ledger, replay_from, note, snapshot_at) = match restored {
             Some(Ok((l, snap))) if snap.replay_from <= complete as u64 => {
                 let note = format!("started from the snapshot at finalized block #{}", snap.boundary.height);
@@ -223,7 +250,7 @@ impl LedgerStore {
                     Some(Err(e)) => format!("snapshot unusable ({e})"),
                     None => "no snapshot".to_string(),
                 };
-                let l = Ledger::new(genesis).map_err(|e| corrupt(1, e))?;
+                let l = Ledger::with_schedule(genesis, schedule).map_err(|e| corrupt(1, e))?;
                 (l, first.len() as u64, format!("{why}; replayed the whole ledger"), 0)
             }
         };
@@ -370,7 +397,8 @@ impl LedgerStore {
         let finals: Vec<FinalHeader> =
             finals.into_iter().map(|f| FinalHeader { location: None, pow_hash: Vec::new(), ..f }).collect();
         snap.boundary_location = None;
-        let ledger = Ledger::restore(genesis, finals, &snap, true)?;
+        let schedule = schedule_for(&genesis.id());
+        let ledger = Ledger::restore(genesis, schedule, finals, &snap, true)?;
         let mut store = LedgerStore::create(&path, ledger.genesis().clone())?;
         store.ledger = ledger;
         // Keep the snapshot's block bodies (the boundary and the blocks whose
@@ -765,6 +793,32 @@ mod tests {
         assert!(fast.open_note().unwrap().contains("snapshot"));
         assert_eq!(fast.ledger().immature_rewards(), immature);
         assert_eq!(LedgerStore::open_full_replay(&path).unwrap().ledger().immature_rewards(), immature);
+    }
+
+    #[test]
+    fn stores_replay_and_restore_across_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let schedule = crate::rules::test_util::upgrade_at(5, 4);
+        let g = genesis_with_validators(&[(1, 100, 100)]);
+        let mut store = LedgerStore::create_with_schedule(&path, g, schedule.clone()).unwrap();
+        finalize_through(&mut store, 16);
+        assert!(store.ledger().boundary().height > 5, "the upgrade is below the snapshot");
+        assert_eq!(store.ledger().header_at(4).unwrap().version, 4);
+        assert_eq!(store.ledger().header_at(5).unwrap().version, 5);
+        let before = fingerprint(&store);
+        drop(store);
+        let fast = LedgerStore::open_with_schedule(&path, schedule.clone()).unwrap();
+        assert!(fast.open_note().unwrap().contains("snapshot"), "{:?}", fast.open_note());
+        assert_eq!(fingerprint(&fast), before);
+        drop(fast);
+        std::fs::remove_file(snapshot_path(&path)).unwrap();
+        let replayed = LedgerStore::open_with_schedule(&path, schedule).unwrap();
+        assert!(replayed.open_note().unwrap().contains("replayed"));
+        assert_eq!(fingerprint(&replayed).0, before.0, "old blocks replay under old rules, new under new");
+        drop(replayed);
+        let Err(old) = LedgerStore::open(&path) else { panic!("a release without the upgrade cannot replay it") };
+        assert!(old.to_string().contains("upgrade required"), "{old}");
     }
 
     #[test]

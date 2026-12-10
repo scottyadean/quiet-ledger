@@ -2,6 +2,7 @@
 //! deterministic encoding, and supply arithmetic.
 
 pub mod hash;
+pub mod hd;
 pub mod hex_bytes;
 pub mod scheme;
 pub mod supply;

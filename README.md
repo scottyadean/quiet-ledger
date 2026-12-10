@@ -57,7 +57,7 @@ cargo test                               # all unit and integration tests
 
 The demo's balances are test units (100 and 0), far below a relay fee (about 3,800 units for an ML-DSA transfer and 7,900 for SLH-DSA at the default 1 unit per byte). The demo's own transfer is mined locally with no fee, so the milestone's 90 / 10 still holds. To send through a running node, use a wallet holding mined coins, or run a local node with `--min-fee-per-byte 0`.
 
-Other commands: `ql wallet new <name> [--scheme slh|ml]`, `ql wallet list`, `ql init --chain-id <id> [--alloc alice=100] [--validator alice=30] [--checkpoint-interval 12] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`, `ql verify` (replays the whole ledger from genesis and checks it matches the snapshot). Use `--data <dir>` to pick a data directory (default `.ql`).
+Other commands: `ql wallet new|restore|derive|phrase|list` (see "Wallet backup" below), `ql init --chain-id <id> [--alloc alice=100] [--validator alice=30] [--checkpoint-interval 12] [--allow slh --allow ml] [--block-secs 300] [--initial-difficulty N]`, `ql chain`, `ql verify` (replays the whole ledger from genesis and checks it matches the snapshot). Use `--data <dir>` to pick a data directory (default `.ql`).
 
 ## Consensus: proof of work
 
@@ -133,6 +133,34 @@ The validator votes from the highest justified checkpoint to the next checkpoint
 
 Finality makes progress only while at least two thirds of the genesis weight is online and voting and miners include the votes. If voting stalls, mining continues and fork choice falls back to justification and work above the last finalized checkpoint. A miner with most of the hashpower can stall finality by refusing to include votes, but cannot reverse a finalized checkpoint. The web UI's finality panel shows the finalized and justified checkpoints, the weight voted on the current link against the two-thirds mark, each validator, and what this node's validator is doing.
 
+## Wallet backup
+
+Every new wallet comes with a 24-word seed phrase (BIP-39 English list, 256 bits of entropy, about 128 bits of security even against a quantum search). The phrase backs up every account made from it, for both signature schemes.
+
+```sh
+ql wallet new alice [--scheme slh|ml] [--passphrase]   # prints the 24 words once
+ql wallet phrase alice                                  # shows them again (needs the password)
+ql wallet restore alice2 [--scheme slh|ml] [--account N] [--passphrase]   # phrase from QL_PHRASE or a hidden prompt
+ql wallet derive savings --from alice [--account N] [--scheme slh|ml]    # next account of the same phrase
+ql wallet list                                          # shows each wallet's phrase id and account
+```
+
+- **Derivation:** the words and an optional passphrase give a 64-byte root (BIP-39 PBKDF2). Each account's key-generation seed is HMAC-SHA512 of the root over `"QL-HD-v1" || scheme || account`, cut to the scheme's seed length. There is no post-quantum version of BIP-32 public derivation, so every account needs the root. The keys are unrelated to Bitcoin or Ethereum keys from the same words.
+- **The phrase is never a command-line argument**, because that would leave it in shell history and process lists. Scripts pass it in `QL_PHRASE`; `--passphrase` reads `QL_PASSPHRASE` or prompts.
+- **Passphrase:** optional, and it changes every address. Forgetting it loses the coins just as losing the words does.
+- **Wallet files** (version 2) store the phrase's entropy and root, encrypted with the wallet password (Argon2id, XChaCha20-Poly1305), plus the account index and a public phrase id. The name, address, account and phrase id are bound to the ciphertext. Wallets from earlier releases (version 1, a random seed and no phrase) still work; to get a phrase for their coins, send the coins to a new wallet.
+- **Not done yet:** after a restore, the wallet does not scan the chain for other used accounts, so restore each account you used with `--account N`.
+
+## Upgrades
+
+Consensus rules can change at a block height without a new genesis.
+
+- **Rule sets:** the header version, the block limits (transfer count and bytes, votes, evidence) and the transaction kinds blocks may carry make up a rule set. Each block is checked against the rule set for its own height, so replaying old blocks applies old rules.
+- **Schedule:** a chain starts with rule set V1 (header version 4) at height 1. A release that changes consensus adds a rule set with a higher header version and a later activation height to that chain's entry in `KNOWN_CHAINS` (`crates/ql-ledger/src/rules.rs`), keyed by genesis hash. The schedule is not part of the genesis, so it can grow after launch. Chains without an entry (local and test chains) keep V1. Before a public network launches, its genesis hash gets an entry.
+- **Nodes that do not upgrade** follow the chain up to the activation height and refuse the first block with a header version they do not know. If that block has valid proof of work on a block they have, they print, and show in `/api/state` and the web UI, that peers have moved to version N at height H and an upgrade is needed. The peer that served it gets no strike.
+- **Peer protocol:** handshakes carry each node's protocol version and the oldest version it still talks to. Two nodes connect if each is at least the other's minimum, so releases can overlap during an upgrade.
+- **Not covered yet:** coinbase maturity, the difficulty and median-time windows and the RandomX epoch stay fixed. Changing them mid-chain needs transition rules first. Rules for bond and unbond, the likely first upgrade, still have to be written.
+
 ## Fees and the mempool
 
 - **Fees:** every transfer carries a signed `fee`. The sender pays `amount + fee`. A block's fees are added to its miner's payout and credited with the block reward 60 blocks later, so fees move existing coins and never create new ones. Consensus accepts any fee, including zero.
@@ -168,12 +196,12 @@ How it works:
 
 - **Transport security:** TLS 1.3 only, and the only key exchange offered or accepted is X25519MLKEM768 (X25519 combined with FIPS 203 ML-KEM-768), so recorded traffic stays private even against a future quantum computer. A peer without post-quantum support fails the handshake; there is no fallback. Plaintext connections get a TLS alert.
 - **Node identity:** mutual TLS with a self-signed Ed25519 certificate per node, created on first start in `node_identity.json` (mode 0600). The node id is a hash of the certificate. Peers can be pinned by id. Certificate signatures are Ed25519, which is not quantum-safe; that only matters to an attacker with a quantum computer during a live handshake, because the key exchange protects recorded traffic. Rust TLS libraries do not support ML-DSA certificates yet.
-- **Handshake:** peers exchange protocol version, chain id, genesis hash, tip and cumulative work. A mismatch is refused. The callee connects back, pinned to the caller's TLS identity, so gossip flows both ways and the address a node gives must be served by that same node.
+- **Handshake:** peers exchange protocol version (and the oldest version they still talk to), chain id, genesis hash, tip and cumulative work. An incompatible version or a different chain or genesis is refused. The callee connects back, pinned to the caller's TLS identity, so gossip flows both ways and the address a node gives must be served by that same node.
 - **Sync:** when a peer reports a better chain (higher justified checkpoint, then more cumulative work) or a higher finalized checkpoint, the node first fetches its finality certificate if needed, then sends a block locator (recent block ids, then exponentially sparser back to genesis, as Bitcoin does). The peer finds where the chains diverge and streams its main chain from there. Each block is fully validated (proof of work, difficulty, reward, timestamps, every transfer) before it is stored, and fork choice decides whether the node switches to the peer's branch.
 - **Gossip:** announce-then-fetch. New transfer, vote and evidence ids and the chain status (tip, work, justified and finalized checkpoints) are announced to every peer except the sender (batched over 100 ms). Peers fetch only transfers they have not seen and sync if behind. Pending transfers are also offered to each newly connected peer and re-offered every maintenance pass (10 s).
 - **Encoding:** ledger objects travel as JSON inside protobuf `bytes`. Receivers recompute every hash and signature from the parsed fields, so the wire encoding cannot change what is valid.
 - **Limits:** 8 MB per message, 1,024 ids per announce, 512 transfers per fetch, 100 blocks per sync request, 32 peers, 32 concurrent requests per connection, 30 s request timeout.
-- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures, stale votes and blocks that conflict with a finalized checkpoint do not count, since they happen honestly when nodes see things in a different order or follow different branches. Fee policy failures (below the minimum fee, a full pool) do not count either. The protocol version is 5.
+- **Misbehaviour:** a peer that sends an invalid signature, a block with fake proof of work or wrong rules, or unrequested data gets a strike; at 10 strikes it is disconnected and its node id is banned for the session. Announces are accepted only from the TLS identity registered at the claimed address. Nonce and balance failures, stale votes and blocks that conflict with a finalized checkpoint do not count, since they happen honestly when nodes see things in a different order or follow different branches. Fee policy failures (below the minimum fee, a full pool) do not count either, and neither does a block from a newer rule set that carries valid proof of work (see "Upgrades"). The protocol version is 6.
 
 Not done yet:
 

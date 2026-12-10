@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use ql_core::{Address, Scheme, SignedTransfer, Transfer};
 use ql_ledger::{Allocation, FinalityParams, Genesis, LedgerStore, MempoolLimits, PowParams, mine_next};
@@ -18,6 +19,7 @@ pub fn now_secs() -> u64 {
     now_ms() / 1000
 }
 use crate::views::{Snapshot, build_snapshot, empty_snapshot};
+use crate::phrase::PhraseSecret;
 use crate::wallet::{Wallet, validate_name};
 
 pub struct Node {
@@ -90,15 +92,82 @@ impl Node {
         Ok(self.wallets_dir().join(format!("{name}.json")))
     }
 
-    pub fn create_wallet(&self, name: &str, scheme: Scheme, password: &str) -> BoxResult<Wallet> {
+    /// Path for a new wallet; fails if the name is taken.
+    fn new_wallet_path(&self, name: &str) -> BoxResult<PathBuf> {
         let path = self.wallet_path(name)?;
         if path.exists() {
             return Err(format!("wallet '{name}' already exists").into());
         }
         std::fs::create_dir_all(self.wallets_dir())?;
-        let wallet = Wallet::create(name, scheme.generate()?, password, self.kdf)?;
+        Ok(path)
+    }
+
+    /// Save account `account` of `phrase` as wallet `name`.
+    fn save_phrase_wallet(
+        &self,
+        name: &str,
+        phrase: &PhraseSecret,
+        scheme: Scheme,
+        account: u32,
+        password: &str,
+    ) -> BoxResult<Wallet> {
+        let path = self.new_wallet_path(name)?;
+        let wallet = Wallet::from_phrase(name, phrase, scheme, account, password, self.kdf)?;
         wallet.save(&path)?;
         Ok(wallet)
+    }
+
+    /// A new wallet with a fresh 24-word seed phrase (account 0). Returns
+    /// the words so the caller can show them once for writing down.
+    pub fn create_wallet(
+        &self,
+        name: &str,
+        scheme: Scheme,
+        password: &str,
+        passphrase: &str,
+    ) -> BoxResult<(Wallet, Zeroizing<String>)> {
+        let phrase = PhraseSecret::generate(passphrase)?;
+        let wallet = self.save_phrase_wallet(name, &phrase, scheme, 0, password)?;
+        Ok((wallet, phrase.words()))
+    }
+
+    /// Rebuild a wallet from its seed phrase (and passphrase, if one was used).
+    pub fn restore_wallet(
+        &self,
+        name: &str,
+        words: &str,
+        passphrase: &str,
+        scheme: Scheme,
+        account: u32,
+        password: &str,
+    ) -> BoxResult<Wallet> {
+        let phrase = PhraseSecret::from_words(words, passphrase)?;
+        self.save_phrase_wallet(name, &phrase, scheme, account, password)
+    }
+
+    /// A new wallet for another account of `from`'s phrase, encrypted with
+    /// the same password. `account` defaults to the next index no local
+    /// wallet of that phrase uses; `scheme` defaults to `from`'s.
+    pub fn derive_wallet(
+        &self,
+        name: &str,
+        from: &str,
+        password: &str,
+        scheme: Option<Scheme>,
+        account: Option<u32>,
+    ) -> BoxResult<Wallet> {
+        let source = self.wallet(from)?;
+        let phrase = source.unlock_phrase(password)?;
+        let account = match account {
+            Some(a) => a,
+            None => next_account(&self.wallets()?, &phrase.id())?,
+        };
+        self.save_phrase_wallet(name, &phrase, scheme.unwrap_or(source.scheme), account, password)
+    }
+
+    /// The seed phrase of wallet `name`.
+    pub fn wallet_phrase(&self, name: &str, password: &str) -> BoxResult<Zeroizing<String>> {
+        Ok(self.wallet(name)?.unlock_phrase(password)?.words())
     }
 
     pub fn wallet(&self, name: &str) -> BoxResult<Wallet> {
@@ -338,6 +407,15 @@ impl Node {
 }
 
 /// Fee for a transfer signed with `scheme` on `chain_id` at `rate_per_byte`.
+/// Lowest account index above every local wallet of the phrase `phrase_id`.
+pub fn next_account(wallets: &[Wallet], phrase_id: &str) -> BoxResult<u32> {
+    let used = wallets.iter().filter(|w| w.phrase_id.as_deref() == Some(phrase_id)).filter_map(|w| w.account).max();
+    match used {
+        None => Ok(0),
+        Some(a) => a.checked_add(1).ok_or_else(|| "no account indexes left for this phrase".into()),
+    }
+}
+
 pub fn default_fee(scheme: Scheme, chain_id: &str, rate_per_byte: u64) -> u64 {
     ql_core::supply::fee_for(rate_per_byte, SignedTransfer::estimated_wire_size(scheme, chain_id)).unwrap_or(u64::MAX)
 }
@@ -387,7 +465,7 @@ pub fn run_demo(node: &Node, scheme: Scheme, password: &str, pow: PowParams) -> 
     }
     for name in ["alice", "bob"] {
         if node.wallet(name).is_err() {
-            node.create_wallet(name, scheme, password)?;
+            node.create_wallet(name, scheme, password, "")?;
         }
     }
     let allocations = [("alice".to_string(), 100 + DEMO_VOTING_STAKE), ("bob".to_string(), 0)];
@@ -507,12 +585,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lost_wallet_comes_back_from_its_phrase_for_both_schemes() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = node(dir.path());
+        for (i, scheme) in Scheme::ALL.into_iter().enumerate() {
+            let (w, words) = n.create_wallet(&format!("orig{i}"), scheme, PW, "").unwrap();
+            assert_eq!((w.account, w.has_phrase()), (Some(0), true));
+            assert_eq!(*n.wallet_phrase(&w.name, PW).unwrap(), *words, "the phrase can be shown again");
+            let back = n.restore_wallet(&format!("back{i}"), &words, "", scheme, 0, "another-password").unwrap();
+            assert_eq!(back.address, w.address);
+            assert_eq!(back.phrase_id, w.phrase_id);
+            let other = n.restore_wallet(&format!("pp{i}"), &words, "extra words", scheme, 0, PW).unwrap();
+            assert_ne!(other.address, w.address, "a passphrase gives different accounts");
+        }
+        assert!(n.restore_wallet("bad", "abandon abandon", "", Scheme::MlDsa44, 0, PW).is_err());
+    }
+
+    #[test]
+    fn derive_takes_the_next_unused_account_of_the_same_phrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = node(dir.path());
+        let (a, words) = n.create_wallet("a", Scheme::MlDsa44, PW, "").unwrap();
+        n.create_wallet("unrelated", Scheme::MlDsa44, PW, "").unwrap();
+        let b = n.derive_wallet("b", "a", PW, None, None).unwrap();
+        let c = n.derive_wallet("c", "b", PW, Some(Scheme::SlhDsaSha2_128s), None).unwrap();
+        assert_eq!((b.account, c.account), (Some(1), Some(2)));
+        assert_eq!((b.phrase_id.clone(), c.scheme), (a.phrase_id.clone(), Scheme::SlhDsaSha2_128s));
+        let pinned = n.derive_wallet("d", "a", PW, None, Some(7)).unwrap();
+        assert_eq!(pinned.account, Some(7));
+        assert_eq!(n.derive_wallet("e", "a", PW, None, None).unwrap().account, Some(8));
+        // Restoring account 1 elsewhere gives b's address.
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = node(other.path()).restore_wallet("b", &words, "", Scheme::MlDsa44, 1, PW).unwrap();
+        assert_eq!(elsewhere.address, b.address);
+        assert!(n.derive_wallet("f", "a", "wrong-password", None, None).is_err());
+    }
+
+    #[test]
+    fn wallets_without_a_phrase_still_work_and_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = node(dir.path());
+        std::fs::create_dir_all(dir.path().join("wallets")).unwrap();
+        let old = Wallet::create("old", Scheme::MlDsa44.generate().unwrap(), PW, TEST_PARAMS).unwrap();
+        old.save(&dir.path().join("wallets/old.json")).unwrap();
+        let loaded = n.wallet("old").unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(Address::of(&loaded.unlock(PW).unwrap()), old.address);
+        assert!(n.wallet_phrase("old", PW).unwrap_err().to_string().contains("before seed phrases"));
+        assert!(n.derive_wallet("new", "old", PW, None, None).is_err());
+    }
+
+    #[test]
+    fn next_account_ignores_other_phrases() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = node(dir.path());
+        let (a, _) = n.create_wallet("a", Scheme::MlDsa44, PW, "").unwrap();
+        let id = a.phrase_id.clone().unwrap();
+        assert_eq!(next_account(&n.wallets().unwrap(), &id).unwrap(), 1);
+        assert_eq!(next_account(&n.wallets().unwrap(), "0000000000000000").unwrap(), 0);
+    }
+
+    #[test]
     fn disallowed_wallet_scheme_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let n = node(dir.path());
-        n.create_wallet("a", Scheme::SlhDsaSha2_128s, PW).unwrap();
-        n.create_wallet("b", Scheme::MlDsa44, PW).unwrap();
-        assert!(n.create_wallet("b", Scheme::MlDsa44, PW).is_err(), "no overwrite");
+        n.create_wallet("a", Scheme::SlhDsaSha2_128s, PW, "").unwrap();
+        n.create_wallet("b", Scheme::MlDsa44, PW, "").unwrap();
+        assert!(n.create_wallet("b", Scheme::MlDsa44, PW, "").is_err(), "no overwrite");
         n.init(&ChainSpec {
             chain_id: "c",
             allocations: &[("a".into(), 10)],

@@ -176,6 +176,7 @@ impl Service {
             let staker = self.staker.lock().unwrap_or_else(|e| e.into_inner());
             f.staker = staker.as_ref().map(|s| StakerView::of(&s.validator(), &s.status(), &names));
         }
+        snap.upgrade_required = self.core().upgrade_notice().map(|n| n.message());
         snap.p2p_addr = self.net.listen_addr().to_string();
         snap.node_id = self.net.node_id().to_string();
         snap.peers = self

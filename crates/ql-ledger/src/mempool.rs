@@ -177,7 +177,7 @@ impl Mempool {
 
     /// Apply `p` on top of the projected state and append it.
     fn admit(&mut self, ledger: &Ledger, p: PendingTransfer, sig: SignatureCheck) -> Result<[u8; 64], LedgerError> {
-        apply_transfer_rules(ledger.genesis(), &mut self.projected, &|a| ledger.account(a), &p.transfer, sig)?;
+        apply_transfer_rules(ledger.genesis(), ledger.next_rules(), &mut self.projected, &|a| ledger.account(a), &p.transfer, sig)?;
         *self.per_sender.entry(p.sender()).or_default() += 1;
         self.ids.insert(p.id);
         let id = p.id;
@@ -294,7 +294,7 @@ impl Mempool {
             heads.sort_by(|a, b| cmp_fee_rate(b.fee(), a.fee()));
             let base = |a: &Address| ledger.account(a);
             let pick = heads.into_iter().find(|p| {
-                apply_transfer_rules(ledger.genesis(), &mut overlay, &base, &p.transfer, SignatureCheck::AlreadyVerified)
+                apply_transfer_rules(ledger.genesis(), ledger.next_rules(), &mut overlay, &base, &p.transfer, SignatureCheck::AlreadyVerified)
                     .is_ok()
             });
             let Some(p) = pick else { break };

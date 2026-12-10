@@ -57,6 +57,8 @@ message HandshakeRequest {
   bytes justified_id = 9;
   uint64 finalized_height = 10;
   bytes finalized_id = 11;
+  // Oldest protocol version the caller still talks to (0: only its own).
+  uint32 min_protocol_version = 12;
 }
 
 message HandshakeResponse {
@@ -71,6 +73,7 @@ message HandshakeResponse {
   bytes justified_id = 9;
   uint64 finalized_height = 10;
   bytes finalized_id = 11;
+  uint32 min_protocol_version = 12;
 }
 
 message GetGenesisRequest {}

@@ -34,7 +34,12 @@ pub enum LedgerError {
     InsufficientFunds { balance: u64, amount: u64 },
     BalanceOverflow,
     BadHeight { expected: u64, got: u64 },
+    /// A known header version used at a height whose rules want another.
     BadVersion(u32),
+    /// A header version newer than any rule set this node knows: the chain
+    /// has upgraded past this release.
+    UnknownVersion { got: u32, max_known: u32 },
+    BadSchedule(String),
     DuplicateBlock,
     UnknownParent,
     InvalidParent,
@@ -98,7 +103,12 @@ impl fmt::Display for LedgerError {
             Self::InsufficientFunds { balance, amount } => write!(f, "insufficient funds: balance {balance}, amount plus fee {amount}"),
             Self::BalanceOverflow => f.write_str("recipient balance would overflow"),
             Self::BadHeight { expected, got } => write!(f, "bad block height: expected {expected}, got {got}"),
-            Self::BadVersion(v) => write!(f, "unsupported block version {v}"),
+            Self::BadVersion(v) => write!(f, "block version {v} is not the one the rules require at this height"),
+            Self::UnknownVersion { got, max_known } => write!(
+                f,
+                "block version {got} is newer than this node's rules (up to version {max_known}): upgrade required"
+            ),
+            Self::BadSchedule(m) => write!(f, "bad upgrade schedule: {m}"),
             Self::DuplicateBlock => f.write_str("block already known"),
             Self::UnknownParent => f.write_str("block's parent is unknown"),
             Self::InvalidParent => f.write_str("block builds on an invalid block"),
@@ -107,16 +117,14 @@ impl fmt::Display for LedgerError {
             Self::TimestampInFuture => f.write_str("timestamp is too far in the future"),
             Self::BadReward { expected, got } => write!(f, "wrong block reward: expected {expected}, got {got}"),
             Self::TooManyTransfers => f.write_str("too many transfers in block"),
-            Self::TooManyTransferBytes => {
-                write!(f, "block transfers exceed {} bytes", crate::block::MAX_BLOCK_TRANSFER_BYTES)
-            }
+            Self::TooManyTransferBytes => f.write_str("block transfers exceed the byte limit"),
             Self::TooManyVotes => f.write_str("too many finality votes in block"),
             Self::TooManyEvidence => f.write_str("too many slashing evidence items in block"),
             Self::BadBodyRoot => f.write_str("block body does not match the header commitments"),
             Self::BadStateRoot => f.write_str("checkpoint state root does not match the state it builds on"),
             Self::InsufficientWork => f.write_str("proof of work does not meet the difficulty"),
             Self::StakingDisabled => {
-                f.write_str("bond and unbond are not enabled in this protocol version (genesis validators only)")
+                f.write_str("this transaction kind is not enabled at this height (bond and unbond await an upgrade)")
             }
             Self::Finality(e) => write!(f, "finality: {e}"),
             Self::ConflictsWithFinalized => f.write_str("block's branch does not contain the finalized checkpoint"),
